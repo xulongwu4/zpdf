@@ -98,7 +98,7 @@ changed file, `o`, `R` and closing the window warn once; repeat the command or a
 | `:sp [path]`, `:vs [path]` | split, optionally opening another file |
 | `:close`, `:only` | close this pane / all other panes |
 | `:tabnew [path]`, `:tabclose`, `:tabonly` | new tab / close tab / close other tabs |
-| `:tabnext [n]`, `:tabprev`, `:tabfirst`, `:tablast` | switch tabs |
+| `:tabnext [n]`, `:tabp`, `:tabfirst`, `:tablast` | switch tabs |
 
 ## Layout
 
