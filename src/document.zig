@@ -75,6 +75,8 @@ pub const Annot = struct {
     /// Page text under a markup annotation; empty for other kinds.
     text: [:0]u8,
     color: ?[3]u8,
+    /// Font, size and color of a free-text annotation.
+    style: ?TextStyle = null,
 
     pub fn deinit(self: Annot, gpa: std.mem.Allocator) void {
         gpa.free(self.contents);
@@ -109,6 +111,111 @@ pub const highlight_color = [3]u8{ 0xff, 0xd8, 0x4d };
 pub const underline_color = [3]u8{ 0x3d, 0x8b, 0xfd };
 pub const strikeout_color = [3]u8{ 0xe5, 0x48, 0x4d };
 pub const note_color = [3]u8{ 0xff, 0xd8, 0x4d };
+
+/// A standard PDF font usable in free text, and the installed family that matches its metrics.
+pub const FontFace = struct { pdf: [:0]const u8, family: [:0]const u8, bold: bool, label: []const u8 };
+pub const text_fonts = [_]FontFace{
+    .{ .pdf = "Helvetica", .family = "Helvetica", .bold = false, .label = "Sans" },
+    .{ .pdf = "Helvetica-Bold", .family = "Helvetica", .bold = true, .label = "Sans Bold" },
+    .{ .pdf = "Times-Roman", .family = "Times", .bold = false, .label = "Serif" },
+    .{ .pdf = "Courier", .family = "Courier", .bold = false, .label = "Mono" },
+};
+pub const text_colors = [_][3]u8{
+    .{ 0xd9, 0x30, 0x25 }, // red
+    .{ 0x1f, 0x5f, 0xd6 }, // blue
+    .{ 0x1a, 0x7f, 0x37 }, // green
+    .{ 0x00, 0x00, 0x00 }, // black
+    .{ 0xd9, 0x6c, 0x00 }, // orange
+    .{ 0x86, 0x3b, 0xc9 }, // purple
+};
+pub const text_size_min: f64 = 6;
+pub const text_size_max: f64 = 72;
+/// Free text wraps at this width (points).
+pub const free_text_max_w: f64 = 300;
+
+pub const TextStyle = struct {
+    font: usize = 0,
+    size: f64 = 12,
+    color: [3]u8 = text_colors[0],
+
+    pub fn face(st: TextStyle) FontFace {
+        return text_fonts[@min(st.font, text_fonts.len - 1)];
+    }
+
+    /// Pango description of the face at `scale` pixels per point.
+    pub fn pangoFont(st: TextStyle, scale: f64) ?*c.PangoFontDescription {
+        const fd = c.pango_font_description_new() orelse return null;
+        const f = st.face();
+        c.pango_font_description_set_family(fd, f.family.ptr);
+        c.pango_font_description_set_weight(fd, if (f.bold) c.PANGO_WEIGHT_BOLD else c.PANGO_WEIGHT_NORMAL);
+        c.pango_font_description_set_absolute_size(fd, st.size * scale * c.PANGO_SCALE);
+        return fd;
+    }
+};
+
+/// Box (points) that fits `text` as poppler lays it out: wrapped at
+/// `free_text_max_w`, one font size per line.
+pub fn textBox(st: TextStyle, text: []const u8) layout.Size {
+    const fallback: layout.Size = .{ .w = free_text_max_w, .h = st.size * 1.4 };
+    const ctx = c.pango_font_map_create_context(c.pango_cairo_font_map_get_default()) orelse return fallback;
+    defer c.g_object_unref(ctx);
+    c.pango_cairo_context_set_resolution(ctx, 72);
+    const lay = c.pango_layout_new(ctx) orelse return fallback;
+    defer c.g_object_unref(lay);
+    const fd = st.pangoFont(1) orelse return fallback;
+    defer c.pango_font_description_free(fd);
+    c.pango_layout_set_font_description(lay, fd);
+    c.pango_layout_set_width(lay, @intFromFloat((free_text_max_w - 6) * c.PANGO_SCALE));
+    c.pango_layout_set_wrap(lay, c.PANGO_WRAP_WORD_CHAR);
+    c.pango_layout_set_text(lay, text.ptr, @intCast(text.len));
+    var ink: c.PangoRectangle = undefined;
+    var logical: c.PangoRectangle = undefined;
+    c.pango_layout_get_pixel_extents(lay, &ink, &logical);
+    const lines: f64 = @floatFromInt(@max(1, c.pango_layout_get_line_count(lay)));
+    return .{
+        .w = @min(free_text_max_w, @as(f64, @floatFromInt(logical.width)) + 6),
+        .h = lines * st.size + st.size * 0.45 + 2,
+    };
+}
+
+fn toPopplerColor(rgb: [3]u8) c.PopplerColor {
+    return .{ .red = @as(u16, rgb[0]) * 257, .green = @as(u16, rgb[1]) * 257, .blue = @as(u16, rgb[2]) * 257 };
+}
+
+fn fromPopplerColor(pc: c.PopplerColor) [3]u8 {
+    return .{ @intCast(pc.red >> 8), @intCast(pc.green >> 8), @intCast(pc.blue >> 8) };
+}
+
+fn freeTextStyle(obj: *c.PopplerAnnot) TextStyle {
+    var st: TextStyle = .{};
+    const ft: *c.PopplerAnnotFreeText = @ptrCast(obj);
+    if (c.poppler_annot_free_text_get_font_desc(ft)) |fd| {
+        defer c.poppler_font_description_free(fd);
+        if (fd.*.font_name != null) {
+            const name = std.mem.span(fd.*.font_name);
+            for (text_fonts, 0..) |f, k| if (std.mem.eql(u8, f.pdf, name)) {
+                st.font = k;
+            };
+        }
+        if (fd.*.size_pt > 0) st.size = fd.*.size_pt;
+    }
+    if (c.poppler_annot_free_text_get_font_color(ft)) |pc| {
+        defer c.g_free(pc);
+        st.color = fromPopplerColor(pc.*);
+    }
+    return st;
+}
+
+fn applyStyle(obj: *c.PopplerAnnot, st: TextStyle) void {
+    const ft: *c.PopplerAnnotFreeText = @ptrCast(obj);
+    const fd = c.poppler_font_description_new(st.face().pdf.ptr);
+    defer c.poppler_font_description_free(fd);
+    fd.*.size_pt = st.size;
+    c.poppler_annot_free_text_set_font_desc(ft, fd);
+    var pc = toPopplerColor(st.color);
+    c.poppler_annot_free_text_set_font_color(ft, &pc);
+    c.poppler_annot_set_border_width(obj, 0);
+}
 
 /// Mirror of `struct _PopplerDest`; translate-c makes it opaque because of
 /// its trailing bitfields (`change_left:1, change_top:1, change_zoom:1`).
@@ -361,8 +468,10 @@ pub const Document = struct {
             var color: ?[3]u8 = null;
             if (c.poppler_annot_get_color(obj)) |pc| {
                 defer c.g_free(pc);
-                color = .{ @intCast(pc.*.red >> 8), @intCast(pc.*.green >> 8), @intCast(pc.*.blue >> 8) };
+                color = fromPopplerColor(pc.*);
             }
+            const style: ?TextStyle = if (kind == .free_text) freeTextStyle(obj) else null;
+            if (style) |st| color = st.color;
             try out.append(self.gpa, .{
                 .page = i,
                 .rect = self.flip(i, m.area),
@@ -371,6 +480,7 @@ pub const Document = struct {
                 .contents = contents,
                 .text = text,
                 .color = color,
+                .style = style,
             });
         }
         const S = struct {
@@ -449,13 +559,13 @@ pub const Document = struct {
     }
 
     fn setCommon(obj: *c.PopplerAnnot, color: [3]u8, contents: []const u8) void {
-        var pc: c.PopplerColor = .{
-            .red = @as(u16, color[0]) * 257,
-            .green = @as(u16, color[1]) * 257,
-            .blue = @as(u16, color[2]) * 257,
-        };
+        var pc = toPopplerColor(color);
         c.poppler_annot_set_color(obj, &pc);
         if (contents.len > 0) setContentsRaw(obj, contents);
+        setAuthor(obj);
+    }
+
+    fn setAuthor(obj: *c.PopplerAnnot) void {
         const name = c.g_get_real_name();
         const user = if (name != null and std.mem.span(name).len > 0 and !std.mem.eql(u8, std.mem.span(name), "Unknown")) name else c.g_get_user_name();
         if (user != null) c.poppler_annot_markup_set_label(@ptrCast(obj), user);
@@ -519,6 +629,41 @@ pub const Document = struct {
         c.poppler_annot_text_set_icon(@ptrCast(obj), "Note");
         setCommon(obj, note_color, contents);
         c.poppler_page_add_annot(self.pages[i], obj);
+    }
+
+    /// PDF rectangle of the box with top-left (x, y) and size `sz`, kept on page `i`.
+    fn boxArea(self: *Document, i: usize, x: f64, y: f64, sz: layout.Size) c.PopplerRectangle {
+        const s = self.sizes[i];
+        const nx = std.math.clamp(x, 0, @max(0, s.w - sz.w));
+        const ny = std.math.clamp(y, 0, @max(0, s.h - sz.h));
+        return .{ .x1 = nx, .y1 = s.h - ny - sz.h, .x2 = nx + sz.w, .y2 = s.h - ny };
+    }
+
+    /// Adds free text whose top-left corner is at (x, y) in top-left points.
+    pub fn addFreeText(self: *Document, i: usize, x: f64, y: f64, st: TextStyle, text: []const u8) !void {
+        var area = self.boxArea(i, x, y, textBox(st, text));
+        const obj: *c.PopplerAnnot = c.poppler_annot_free_text_new(self.doc, &area) orelse return error.AnnotFailed;
+        defer c.g_object_unref(obj);
+        applyStyle(obj, st);
+        setContentsRaw(obj, text);
+        setAuthor(obj);
+        c.poppler_page_add_annot(self.pages[i], obj);
+    }
+
+    /// Restyles and rewrites free text, keeping its top-left corner.
+    pub fn updateFreeText(self: *Document, a: Annot, st: TextStyle, text: []const u8) void {
+        applyStyle(a.obj, st);
+        setContentsRaw(a.obj, text);
+        var area = self.boxArea(a.page, a.rect.x, a.rect.y, textBox(st, text));
+        c.poppler_annot_set_rectangle(a.obj, &area);
+    }
+
+    /// Moves an annotation on page `i` so its top-left corner is at (x, y).
+    pub fn moveAnnot(self: *Document, i: usize, obj: *c.PopplerAnnot, x: f64, y: f64) void {
+        var r: c.PopplerRectangle = undefined;
+        c.poppler_annot_get_rectangle(obj, &r);
+        var area = self.boxArea(i, x, y, .{ .w = @abs(r.x2 - r.x1), .h = @abs(r.y2 - r.y1) });
+        c.poppler_annot_set_rectangle(obj, &area);
     }
 
     pub fn removeAnnot(self: *Document, a: Annot) void {

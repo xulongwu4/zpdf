@@ -37,6 +37,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `v` | visual mode: select text (or drag with the mouse) |
 | `A` | annotation list |
 | right click | add a sticky note at the pointer |
+| shift + right click | add free text at the pointer |
 | `?` | help card |
 | `q` | close the pane; quits after the last one |
 
@@ -73,11 +74,32 @@ In visual mode, move the cursor with `h` `j` `k` `l` `w` `b` `e` `0` `$` `gg` `G
 | `s` | strike out |
 | `c` | highlight with a comment |
 | `t` | sticky note with a comment |
+| `T` | free text below the cursor |
 | `y` or `^c` | copy the text |
 | Esc, `v` | leave visual mode |
 
-In the annotation list (`A`): `j` `k` move and preview, Enter jumps, `e` or `c` edits the comment,
-`d` or `x` deletes, Esc returns to where you were. Hover an annotation to see its comment.
+In the annotation list (`A`): `j` `k` move and preview, Enter jumps, `e` or `c` edits the comment
+(or the text of a text box), `d` or `x` deletes, `m` moves a text box or note, Esc returns to where
+you were. Hover an annotation to see its comment.
+
+### Free text
+
+Free text is a text box drawn on the page (a PDF FreeText annotation). While typing it, a live
+preview shows the final result, and these keys set its style:
+
+| Keys | Action |
+|---|---|
+| `^f` | cycle font: sans, sans bold, serif, mono |
+| `^k` | cycle color: red, blue, green, black, orange, purple |
+| `^+` `^-`, Up Down | font size (6–72 pt) |
+| Enter, Esc | save, cancel |
+
+The last style is kept for the next text box. Editing with `e` reuses the box's style. An empty
+text deletes the box.
+
+To move a text box or note, press `m` on it in the list. Then `h` `j` `k` `l` move it 2 pt and
+`H` `J` `K` `L` 20 pt (counts work), Enter keeps the move and Esc cancels it. You can also drag it
+with the mouse.
 
 Annotations are written into the PDF with `:w` (or `:w <path>` for a copy). A dot after the file
 name in the status bar and in the tab means there are unsaved changes. Closing the last pane of a

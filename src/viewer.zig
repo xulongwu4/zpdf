@@ -18,7 +18,7 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots };
+const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move };
 const ZoomMode = enum { fit_width, fit_page, custom };
 
 const Cached = struct { surface: *c.cairo_surface_t, scale: f64, dark: bool };
@@ -33,8 +33,27 @@ const NoteTarget = union(enum) {
     none,
     markup: struct { sel: Sel, kind: docmod.MarkupKind },
     sticky: PagePoint,
+    free_text: PagePoint,
     edit: AnnotRef,
 };
+
+/// An annotation being dragged or nudged; `x`, `y` is its top-left in page points.
+const Move = struct {
+    buf: *Buffer,
+    obj: *c.PopplerAnnot,
+    page: usize,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    ox: f64,
+    oy: f64,
+    was_dirty: bool,
+    /// Started from the annotations panel, which it returns to.
+    panel: bool,
+};
+
+const Cursor = enum { default, text, move };
 
 /// A document and its annotation state, shared by every pane that shows it.
 const Buffer = struct {
@@ -175,7 +194,10 @@ pub const Viewer = struct {
     annot_sel: usize = 0,
     annot_top: usize = 0,
     annot_origin: f64 = 0,
-    text_cursor: bool = false,
+    cursor: Cursor = .default,
+    text_style: docmod.TextStyle = .{},
+    moving: ?Move = null,
+    drag_grab: ?AnnotRef = null,
     quit_armed: i64 = 0,
 
     dark: bool = false,
@@ -248,6 +270,7 @@ pub const Viewer = struct {
         c.gtk_gesture_single_set_button(@ptrCast(drag), 0);
         connect(drag, "drag-begin", &onDragBegin, v);
         connect(drag, "drag-update", &onDragUpdate, v);
+        connect(drag, "drag-end", &onDragEnd, v);
         c.gtk_widget_add_controller(area, @ptrCast(drag));
 
         const click = c.gtk_gesture_click_new();
@@ -369,6 +392,7 @@ pub const Viewer = struct {
 
     /// Back to normal mode, dropping mode state tied to the old pane or document.
     fn resetMode(v: *Viewer) void {
+        v.endMove(false);
         v.mode = .normal;
         v.clearLinks();
         v.annot_list.clearRetainingCapacity();
@@ -997,6 +1021,7 @@ pub const Viewer = struct {
             .outline => v.outlineKey(key),
             .visual => v.visualKey(key),
             .annots => v.annotsKey(key),
+            .move => v.moveKey(key),
             .hints => v.hintKey(key),
             .help => v.mode = .normal,
         }
@@ -1111,6 +1136,7 @@ pub const Viewer = struct {
                     else => v.runCommand(text_),
                 }
             },
+            .up, .down => if (v.mode == .note and v.isTextNote()) v.textSize(if (s == .up) 1 else -1),
             .backspace => {
                 if (v.line_len == 0) {
                     if (v.mode != .note) v.mode = .normal;
@@ -1122,7 +1148,21 @@ pub const Viewer = struct {
             },
             else => {},
         } else if (key.ctrl) {
-            if (key.char == 'u') v.line_len = 0;
+            if (key.char == 'u') {
+                v.line_len = 0;
+            } else if (v.mode == .note and v.isTextNote()) switch (key.char) {
+                'f' => v.text_style.font = (v.text_style.font + 1) % docmod.text_fonts.len,
+                'k' => {
+                    var k: usize = 0;
+                    for (docmod.text_colors, 0..) |col, j| if (std.mem.eql(u8, &col, &v.text_style.color)) {
+                        k = j + 1;
+                    };
+                    v.text_style.color = docmod.text_colors[k % docmod.text_colors.len];
+                },
+                '=', '+' => v.textSize(1),
+                '-', '_' => v.textSize(-1),
+                else => {},
+            };
         } else {
             var buf: [4]u8 = undefined;
             const len = std.unicode.utf8Encode(key.char, &buf) catch return;
@@ -1491,6 +1531,11 @@ pub const Viewer = struct {
                 v.note = .{ .sticky = .{ .page = v.sel.page, .x = r.x + r.w, .y = r.y - 16 } };
                 v.beginLine(.note);
             },
+            'T' => {
+                const r = pt.chars[v.sel.cursor].rect;
+                v.note = .{ .free_text = .{ .page = v.sel.page, .x = r.x, .y = r.y + r.h + 2 } };
+                v.beginLine(.note);
+            },
             'y' => v.copySelection(),
             'v', 'q' => v.mode = .normal,
             else => {},
@@ -1552,16 +1597,21 @@ pub const Viewer = struct {
 
     /// Drops page `i`'s cached annotations and re-renders it after an edit.
     fn annotChanged(v: *Viewer, l: *Loaded, i: usize) void {
-        if (l.buf.annots[i]) |*list| {
+        v.bufChanged(l.buf, i);
+    }
+
+    /// Drops page `i`'s annotation list and re-renders it in every pane showing `buf`.
+    fn bufChanged(v: *Viewer, buf: *Buffer, i: usize) void {
+        if (buf.annots[i]) |*list| {
             for (list.items) |a| a.deinit(v.gpa);
             list.deinit(v.gpa);
         }
-        l.buf.annots[i] = null;
-        for (v.panes.items) |q| if (q.loaded) |ql| if (ql.buf == l.buf) {
+        buf.annots[i] = null;
+        for (v.panes.items) |q| if (q.loaded) |ql| if (ql.buf == buf) {
             if (ql.cache[i]) |*e| e.scale = 0;
             q.hover = null;
         };
-        l.buf.dirty = true;
+        buf.dirty = true;
         v.scheduleRender();
         v.queueDraw();
     }
@@ -1592,6 +1642,19 @@ pub const Viewer = struct {
         v.note = .none;
     }
 
+    /// Whether the note prompt writes free text (new or edited).
+    fn isTextNote(v: *Viewer) bool {
+        return switch (v.note) {
+            .free_text => true,
+            .edit => |ref| if (v.doc()) |l| (if (v.annotAt(l, ref)) |a| a.kind == .free_text else false) else false,
+            else => false,
+        };
+    }
+
+    fn textSize(v: *Viewer, delta: f64) void {
+        v.text_style.size = std.math.clamp(@round(v.text_style.size) + delta, docmod.text_size_min, docmod.text_size_max);
+    }
+
     fn finishNote(v: *Viewer, raw: []const u8) void {
         const target = v.note;
         v.note = .none;
@@ -1606,8 +1669,22 @@ pub const Viewer = struct {
                 v.annotChanged(l, p.page);
                 v.toast("Note added  \u{00b7}  :w to save", .{});
             },
+            .free_text => |p| {
+                if (s.len == 0) return v.toast("Empty text discarded", .{});
+                l.buf.doc.addFreeText(p.page, p.x, p.y, v.text_style, s) catch return v.toast("Cannot add the text", .{});
+                v.annotChanged(l, p.page);
+                v.toast("Text added  \u{00b7}  :w to save", .{});
+            },
             .edit => |ref| {
                 const a = v.annotAt(l, ref) orelse return;
+                if (a.kind == .free_text) {
+                    v.mode = .annots;
+                    if (s.len == 0) return v.deleteAnnot(l);
+                    l.buf.doc.updateFreeText(a.*, v.text_style, s);
+                    v.annotChanged(l, ref.page);
+                    v.rebuildAnnotList();
+                    return v.toast("Text updated", .{});
+                }
                 l.buf.doc.setContents(a.*, s);
                 v.annotChanged(l, ref.page);
                 v.rebuildAnnotList();
@@ -1683,6 +1760,7 @@ pub const Viewer = struct {
             'e', 'c' => {
                 const ref = v.annot_list.items[sel];
                 const a = v.annotAt(l, ref) orelse return;
+                if (a.style) |st| v.text_style = st;
                 v.note = .{ .edit = ref };
                 v.beginLine(.note);
                 var len = @min(a.contents.len, v.line.len);
@@ -1692,6 +1770,12 @@ pub const Viewer = struct {
                 return;
             },
             'd', 'x' => return v.deleteAnnot(l),
+            'm' => {
+                const ref = v.annot_list.items[sel];
+                const a = v.annotAt(l, ref) orelse return;
+                if (v.beginMove(l, a.*, true)) v.mode = .move;
+                return;
+            },
             'q', 'A' => return v.closeAnnots(),
             else => {},
         }
@@ -1734,23 +1818,150 @@ pub const Viewer = struct {
         return .{ .page = i, .x = (dx - r.x) / l.lay.ppu, .y = (dy - r.y) / l.lay.ppu };
     }
 
+    /// Starts moving `a` (free text or sticky note); false when it cannot move.
+    fn beginMove(v: *Viewer, l: *Loaded, a: docmod.Annot, panel: bool) bool {
+        if (a.kind != .free_text and a.kind != .note) {
+            v.toast("Only text boxes and notes can be moved", .{});
+            return false;
+        }
+        v.endMove(false);
+        v.moving = .{
+            .buf = l.buf,
+            .obj = @ptrCast(c.g_object_ref(a.obj)),
+            .page = a.page,
+            .x = a.rect.x,
+            .y = a.rect.y,
+            .w = a.rect.w,
+            .h = a.rect.h,
+            .ox = a.rect.x,
+            .oy = a.rect.y,
+            .was_dirty = l.buf.dirty,
+            .panel = panel,
+        };
+        return true;
+    }
+
+    fn moveTo(v: *Viewer, x: f64, y: f64) void {
+        const m = &(v.moving orelse return);
+        const s = m.buf.doc.sizes[m.page];
+        const nx = std.math.clamp(x, 0, @max(0, s.w - m.w));
+        const ny = std.math.clamp(y, 0, @max(0, s.h - m.h));
+        if (nx == m.x and ny == m.y) return;
+        m.x = nx;
+        m.y = ny;
+        m.buf.doc.moveAnnot(m.page, m.obj, nx, ny);
+        v.bufChanged(m.buf, m.page);
+    }
+
+    /// Ends a move, keeping the new position or restoring the old one.
+    fn endMove(v: *Viewer, keep: bool) void {
+        const m = v.moving orelse return;
+        v.moving = null;
+        defer c.g_object_unref(m.obj);
+        const moved = m.x != m.ox or m.y != m.oy;
+        if (!keep and moved) {
+            m.buf.doc.moveAnnot(m.page, m.obj, m.ox, m.oy);
+            v.bufChanged(m.buf, m.page);
+            m.buf.dirty = m.was_dirty;
+        }
+        if (v.mode != .move) return;
+        if (!m.panel) {
+            v.mode = .normal;
+        } else {
+            v.mode = .annots;
+            v.rebuildAnnotList();
+            // Re-select the moved annotation; the list is sorted by position.
+            const l = v.doc() orelse return;
+            const x = if (keep) m.x else m.ox;
+            const y = if (keep) m.y else m.oy;
+            for (v.annot_list.items, 0..) |ref, k| if (ref.page == m.page) {
+                const a = v.annotAt(l, ref) orelse continue;
+                if (@abs(a.rect.x - x) < 1.5 and @abs(a.rect.y - y) < 1.5) {
+                    v.annot_sel = k;
+                    break;
+                }
+            };
+        }
+        if (keep and moved) v.toast("Moved  \u{00b7}  :w to save", .{});
+    }
+
+    fn moveKey(v: *Viewer, key: input.Key) void {
+        const m = v.moving orelse {
+            v.mode = .normal;
+            return;
+        };
+        var ch: u21 = key.char;
+        if (key.special) |s| ch = switch (s) {
+            .escape => return v.endMove(false),
+            .enter => return v.endMove(true),
+            .left => 'h',
+            .right => 'l',
+            .down => 'j',
+            .up => 'k',
+            else => return,
+        } else if (key.ctrl) return;
+        if (ch >= '0' and ch <= '9' and (ch != '0' or v.vcount > 0)) {
+            v.vcount = @min(v.vcount * 10 + (ch - '0'), 9999);
+            return;
+        }
+        const n: f64 = @floatFromInt(@max(1, v.vcount));
+        v.vcount = 0;
+        const step: f64 = if (ch >= 'A' and ch <= 'Z') 20 else 2;
+        const d = n * step;
+        switch (ch) {
+            'h', 'H' => v.moveTo(m.x - d, m.y),
+            'l', 'L' => v.moveTo(m.x + d, m.y),
+            'j', 'J' => v.moveTo(m.x, m.y + d),
+            'k', 'K' => v.moveTo(m.x, m.y - d),
+            'q' => v.endMove(false),
+            else => {},
+        }
+    }
+
+    /// The free text or note at (x, y) in pane coordinates.
+    fn movableAt(v: *Viewer, x: f64, y: f64) ?AnnotRef {
+        const p = v.pagePoint(x, y) orelse return null;
+        const l = v.doc() orelse return null;
+        const list = v.pageAnnots(l, p.page);
+        var k = list.len;
+        while (k > 0) {
+            k -= 1;
+            const a = list[k];
+            const r = a.rect;
+            if ((a.kind == .free_text or a.kind == .note) and p.x >= r.x and p.x <= r.x + r.w and p.y >= r.y and p.y <= r.y + r.h)
+                return .{ .page = p.page, .idx = k };
+        }
+        return null;
+    }
+
+    fn setCursor(v: *Viewer, cur: Cursor) void {
+        if (cur == v.cursor) return;
+        v.cursor = cur;
+        c.gtk_widget_set_cursor_from_name(v.area, switch (cur) {
+            .default => null,
+            .text => "text",
+            .move => "move",
+        });
+    }
+
     fn updateHover(v: *Viewer, x: f64, y: f64) void {
         var found: ?AnnotRef = null;
         const pp = v.pagePoint(x, y);
         if (pp) |p| if (v.doc()) |l| {
             for (v.pageAnnots(l, p.page), 0..) |a, k| {
                 const r = a.rect;
-                if (a.contents.len > 0 and p.x >= r.x - 2 and p.x <= r.x + r.w + 2 and p.y >= r.y - 2 and p.y <= r.y + r.h + 2) {
+                if (a.contents.len > 0 and a.kind != .free_text and p.x >= r.x - 2 and p.x <= r.x + r.w + 2 and p.y >= r.y - 2 and p.y <= r.y + r.h + 2) {
                     found = .{ .page = p.page, .idx = k };
                     break;
                 }
             }
         };
-        const on_text = pp != null and (v.mode == .normal or v.mode == .visual);
-        if (on_text != v.text_cursor) {
-            v.text_cursor = on_text;
-            c.gtk_widget_set_cursor_from_name(v.area, if (on_text) "text" else null);
-        }
+        v.setCursor(if (pp == null) .default else switch (v.mode) {
+            .normal => if (v.movableAt(x, y) != null) .move else .text,
+            .visual => .text,
+            .move => .move,
+            else => .default,
+        });
         const same = if (found) |f| (if (v.p.hover) |h| f.page == h.page and f.idx == h.idx else false) else v.p.hover == null;
         if (!same) {
             v.p.hover = found;
@@ -2022,6 +2233,10 @@ pub const Viewer = struct {
             c.cairo_set_line_width(cr, 1.5);
             c.cairo_stroke(cr);
         }
+        if (v.mode == .note) if (v.textTarget(l)) |tp| if (tp.page == i) v.drawTextPreview(cr, l, tp, x, y);
+        if (v.mode == .move) if (v.moving) |m| if (m.page == i and m.buf == l.buf) {
+            dashed(cr, x + m.x * ppu - 3, y + m.y * ppu - 3, m.w * ppu + 6, m.h * ppu + 6, theme.accent);
+        };
         if (v.mode == .annots and v.annot_sel < v.annot_list.items.len) {
             const ref = v.annot_list.items[v.annot_sel];
             if (ref.page != i) return;
@@ -2031,6 +2246,52 @@ pub const Viewer = struct {
             c.cairo_set_line_width(cr, 2);
             c.cairo_stroke(cr);
         }
+    }
+
+    const TextTarget = struct { page: usize, x: f64, y: f64, old: ?L.Rect };
+
+    /// Where the free-text prompt places its text.
+    fn textTarget(v: *Viewer, l: *Loaded) ?TextTarget {
+        return switch (v.note) {
+            .free_text => |p| .{ .page = p.page, .x = p.x, .y = p.y, .old = null },
+            .edit => |ref| {
+                const a = v.annotAt(l, ref) orelse return null;
+                if (a.kind != .free_text) return null;
+                return .{ .page = ref.page, .x = a.rect.x, .y = a.rect.y, .old = a.rect };
+            },
+            else => null,
+        };
+    }
+
+    /// Live preview of the free text being typed, in its style.
+    fn drawTextPreview(v: *Viewer, cr: *c.cairo_t, l: *Loaded, tp: TextTarget, x: f64, y: f64) void {
+        const ppu = l.lay.ppu;
+        const st = v.text_style;
+        const empty = v.line_len == 0;
+        const s: []const u8 = if (empty) "Type text" else v.line[0..v.line_len];
+        const box = docmod.textBox(st, s);
+        // Same clamping as Document.addFreeText, so the preview shows the final spot.
+        const ps = l.buf.doc.sizes[tp.page];
+        const bx = x + std.math.clamp(tp.x, 0, @max(0, ps.w - box.w)) * ppu;
+        const by = y + std.math.clamp(tp.y, 0, @max(0, ps.h - box.h)) * ppu;
+        if (tp.old) |o| {
+            // Hide the saved version while it is being edited.
+            c.cairo_rectangle(cr, x + o.x * ppu, y + o.y * ppu, o.w * ppu, o.h * ppu);
+            if (v.dark) setRgb8(cr, theme.recolor_dark) else c.cairo_set_source_rgb(cr, 1, 1, 1);
+            c.cairo_fill(cr);
+        }
+        const fd = st.pangoFont(ppu) orelse return;
+        defer c.pango_font_description_free(fd);
+        const lay = makeLayout(cr, s, fd, null) orelse return;
+        defer c.g_object_unref(lay);
+        c.pango_layout_set_width(lay, @intFromFloat((docmod.free_text_max_w - 6) * ppu * c.PANGO_SCALE));
+        c.pango_layout_set_wrap(lay, c.PANGO_WRAP_WORD_CHAR);
+        c.pango_layout_set_line_spacing(lay, 0.87);
+        c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(st.color[0])) / 255, @as(f64, @floatFromInt(st.color[1])) / 255, @as(f64, @floatFromInt(st.color[2])) / 255, if (empty) 0.35 else 1);
+        // Poppler puts the first baseline about 0.27 em lower than Pango does.
+        c.cairo_move_to(cr, bx, by + 0.27 * st.size * ppu);
+        c.pango_cairo_show_layout(cr, lay);
+        dashed(cr, bx - 3, by - 3, box.w * ppu + 6, box.h * ppu + 6, theme.accent);
     }
 
     /// Popup with the comment of the annotation under the pointer.
@@ -2293,8 +2554,8 @@ pub const Viewer = struct {
         .{ "f", "follow a link by hint" },
         .{ "v", "select text (or drag)" },
         .{ "m  u  s", "highlight / underline / strike" },
-        .{ "c  t  y", "comment / sticky note / copy" },
-        .{ "A", "annotations" },
+        .{ "c  t  T  y", "comment / note / text / copy" },
+        .{ "A", "annotations: e edit, m move" },
         .{ "+  -  z", "zoom in / out / 100%" },
         .{ "s  a", "fit width / fit page" },
         .{ "/", "search (smart case)" },
@@ -2368,16 +2629,29 @@ pub const Viewer = struct {
         const pad: f64 = 14;
         switch (v.mode) {
             .command, .search, .note => {
+                const text_note = v.mode == .note and v.isTextNote();
+                var tbuf: [128]u8 = undefined;
+                const tip: []const u8 = if (text_note)
+                    std.fmt.bufPrint(&tbuf, "{s}  {d}pt     ^f font   ^k color   ^+ ^- size   \u{21b5} save   esc", .{ v.text_style.face().label, v.text_style.size }) catch ""
+                else if (v.mode == .note) "\u{21b5} save   esc cancel" else "\u{21b5} run   esc cancel";
+                const tip_w = measure(cr, tip, v.f_ui);
                 const px = if (v.mode == .note)
-                    pad + drawText(cr, "Comment", v.f_bold, pad, mid, theme.match, 1, null) + 10
+                    pad + drawText(cr, if (text_note) "Text" else "Comment", v.f_bold, pad, mid, theme.match, 1, null) + 10
                 else
                     pad + drawText(cr, if (v.mode == .command) ":" else "/", v.f_mono, pad, mid, theme.accent, 1, null) + 2;
-                const tw = drawText(cr, v.line[0..v.line_len], v.f_mono, px, mid, theme.fg, 1, w - px - 220);
+                const tw = drawText(cr, v.line[0..v.line_len], v.f_mono, px, mid, theme.fg, 1, @max(40, w - px - tip_w - 60));
                 setColor(cr, theme.accent, 0.9);
                 c.cairo_rectangle(cr, px + tw + 1, mid - 8, 2, 16);
                 c.cairo_fill(cr);
-                const tip: []const u8 = if (v.mode == .note) "\u{21b5} save   esc cancel" else "\u{21b5} run   esc cancel";
-                _ = drawText(cr, tip, v.f_ui, w - pad - measure(cr, tip, v.f_ui), mid, theme.muted, 1, null);
+                _ = drawText(cr, tip, v.f_ui, w - pad - tip_w, mid, theme.muted, 1, null);
+                if (text_note) {
+                    c.cairo_arc(cr, w - pad - tip_w - 12, mid, 4.5, 0, 2 * pi);
+                    setRgb8(cr, v.text_style.color);
+                    c.cairo_fill_preserve(cr);
+                    setColor(cr, theme.fg, 0.6);
+                    c.cairo_set_line_width(cr, 1);
+                    c.cairo_stroke(cr);
+                }
                 return;
             },
             else => {},
@@ -2386,11 +2660,12 @@ pub const Viewer = struct {
         // Right side: built from the right edge leftwards.
         var rx = w - pad;
         var buf: [96]u8 = undefined;
-        if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots) {
+        if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move) {
             const tip: []const u8 = switch (v.mode) {
                 .outline => "j k move   \u{21b5} open   esc close",
-                .visual => "m highlight   u underline   s strike   c comment   t note   y copy   esc",
-                .annots => "j k move   \u{21b5} go   e edit   d delete   esc back",
+                .visual => "m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
+                .annots => "j k select   \u{21b5} go   e edit   m move   d delete   esc back",
+                .move => "h j k l nudge   H J K L faster   \u{21b5} done   esc cancel",
                 else => "type a label   esc cancel",
             };
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
@@ -2420,6 +2695,18 @@ pub const Viewer = struct {
         if (v.mode == .hints) {
             const lx = pad + drawText(cr, "follow ", v.f_ui, pad, mid, theme.muted, 1, null);
             _ = drawText(cr, v.hint_buf[0..v.hint_typed], v.f_mono, lx, mid, theme.hint, 1, null);
+        } else if (v.mode == .move) {
+            const pill = "MOVE";
+            const pw = measure(cr, pill, v.f_mono) + 14;
+            roundRect(cr, pad - 2, mid - 9.5, pw, 19, 9.5);
+            setColor(cr, theme.match, 0.2);
+            c.cairo_fill(cr);
+            _ = drawText(cr, pill, v.f_mono, pad + 5, mid, theme.match, 1, null);
+            if (v.moving) |m| {
+                var sbuf: [64]u8 = undefined;
+                const info = std.fmt.bufPrint(&sbuf, "{d:.0}, {d:.0} pt  \u{00b7}  p. {d}", .{ m.x, m.y, m.page + 1 }) catch "";
+                _ = drawText(cr, info, v.f_ui, pad + pw + 10, mid, theme.muted, 1, null);
+            }
         } else if (v.mode == .visual) {
             const pill = "VISUAL";
             const pw = measure(cr, pill, v.f_mono) + 14;
@@ -2482,6 +2769,17 @@ fn roundRect(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r0: f64) void {
     c.cairo_arc(cr, x + r, y + h - r, r, pi / 2.0, pi);
     c.cairo_arc(cr, x + r, y + r, r, pi, 1.5 * pi);
     c.cairo_close_path(cr);
+}
+
+/// Dashed outline used for boxes being placed or moved.
+fn dashed(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, col: theme.Rgb) void {
+    const dash = [_]f64{ 4, 3 };
+    c.cairo_set_dash(cr, &dash, dash.len, 0);
+    c.cairo_rectangle(cr, x, y, w, h);
+    setColor(cr, col, 0.95);
+    c.cairo_set_line_width(cr, 1.5);
+    c.cairo_stroke(cr);
+    c.cairo_set_dash(cr, null, 0, 0);
 }
 
 /// Card background: shadow, fill and hairline border.
@@ -2611,6 +2909,7 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
     const v = from(data);
     v.sel_drag = false;
     v.drag_select = false;
+    v.drag_grab = null;
     v.focus_click = false;
     v.drag_pane = v.paneAt(x, y);
     const p = v.drag_pane orelse return;
@@ -2627,6 +2926,12 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
     v.drag_by = y - p.y;
     const button = c.gtk_gesture_single_get_current_button(@ptrCast(gesture));
     if (button != 1 or (v.mode != .normal and v.mode != .visual)) return;
+    if (v.mode == .normal and !v.focus_click) {
+        if (v.movableAt(v.drag_bx, v.drag_by)) |ref| {
+            v.drag_grab = ref;
+            return;
+        }
+    }
     const pp = v.pagePoint(v.drag_bx, v.drag_by) orelse return;
     const l = v.doc() orelse return;
     const pt = v.pageText(l, pp.page) orelse return;
@@ -2638,6 +2943,19 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
 fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.drag_pane != v.p) return;
+    if (v.drag_grab) |ref| {
+        if (!v.sel_drag) {
+            if (ox * ox + oy * oy < 16) return;
+            const l = v.doc() orelse return;
+            const a = v.annotAt(l, ref) orelse return;
+            if (!v.beginMove(l, a.*, false)) return;
+            v.mode = .move;
+            v.sel_drag = true;
+        }
+        const m = v.moving orelse return;
+        const ppu = (v.doc() orelse return).lay.ppu;
+        return v.moveTo(m.ox + ox / ppu, m.oy + oy / ppu);
+    }
     if (!v.drag_select) return v.scrollTo(v.drag_x - ox, v.drag_y - oy, false);
     if (!v.sel_drag and ox * ox + oy * oy < 16) return;
     const l = v.doc() orelse return;
@@ -2651,13 +2969,22 @@ fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c)
     v.queueDraw();
 }
 
-fn onRightClick(_: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
+fn onDragEnd(_: ?*anyopaque, _: f64, _: f64, data: c.gpointer) callconv(.c) void {
+    const v = from(data);
+    v.drag_grab = null;
+    if (v.mode == .move) if (v.moving) |m| if (!m.panel) v.endMove(true);
+}
+
+fn onRightClick(gesture: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.mode != .normal and v.mode != .visual) return;
     const p = v.paneAt(x, y) orelse return;
     v.setFocus(p);
     const pp = v.pagePoint(x - p.x, y - p.y) orelse return;
-    v.note = .{ .sticky = .{ .page = pp.page, .x = pp.x - 10, .y = pp.y - 10 } };
+    const state = c.gtk_event_controller_get_current_event_state(@ptrCast(gesture));
+    if (state & @as(c_uint, @intCast(c.GDK_SHIFT_MASK)) != 0) {
+        v.note = .{ .free_text = .{ .page = pp.page, .x = pp.x, .y = pp.y } };
+    } else v.note = .{ .sticky = .{ .page = pp.page, .x = pp.x - 10, .y = pp.y - 10 } };
     v.beginLine(.note);
     v.queueDraw();
 }
@@ -2672,10 +2999,7 @@ fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void 
         v.queueDraw();
     };
     const target = p orelse {
-        if (v.text_cursor) {
-            v.text_cursor = false;
-            c.gtk_widget_set_cursor_from_name(v.area, null);
-        }
+        v.setCursor(.default);
         return;
     };
     const saved = v.p;
