@@ -154,6 +154,8 @@ const Node = struct {
 const Tab = struct { root: *Node, focus: *Pane };
 
 const tab_h: f64 = 34;
+/// Space between split panes, in pixels.
+const pane_gap: f64 = 8;
 
 pub const Viewer = struct {
     gpa: std.mem.Allocator,
@@ -872,13 +874,13 @@ pub const Viewer = struct {
                 p.h = h;
             },
             .split => |sp| if (sp.cols) {
-                const wa = @round(@max(0, w - 1) * sp.ratio);
+                const wa = @round(@max(0, w - pane_gap) * sp.ratio);
                 layoutNode(sp.a, x, y, wa, h);
-                layoutNode(sp.b, x + wa + 1, y, @max(0, w - wa - 1), h);
+                layoutNode(sp.b, x + wa + pane_gap, y, @max(0, w - wa - pane_gap), h);
             } else {
-                const ha = @round(@max(0, h - 1) * sp.ratio);
+                const ha = @round(@max(0, h - pane_gap) * sp.ratio);
                 layoutNode(sp.a, x, y, w, ha);
-                layoutNode(sp.b, x, y + ha + 1, w, @max(0, h - ha - 1));
+                layoutNode(sp.b, x, y + ha + pane_gap, w, @max(0, h - ha - pane_gap));
             },
         }
     }
@@ -2146,8 +2148,8 @@ pub const Viewer = struct {
         v.updateDeviceScale();
         const vh = @max(0, h - bar_h);
         v.layoutTab();
-        // Panes paint over this; the 1px gaps between them stay as dividers.
-        setColor(cr, theme.border, 1);
+        // Panes paint over this; the gaps between them stay as dividers.
+        setColor(cr, theme.gutter, 1);
         c.cairo_paint(cr);
         if (v.tabs.items.len > 1) v.drawTabs(cr, w);
         v.drawNode(cr, v.tab().root);
@@ -2243,6 +2245,9 @@ pub const Viewer = struct {
     fn drawTabs(v: *Viewer, cr: *c.cairo_t, w: f64) void {
         setColor(cr, theme.panel, 1);
         c.cairo_rectangle(cr, 0, 0, w, tab_h - 1);
+        c.cairo_fill(cr);
+        setColor(cr, theme.border, 1);
+        c.cairo_rectangle(cr, 0, tab_h - 1, w, 1);
         c.cairo_fill(cr);
         const tw = v.tabWidth(w);
         const mid = tab_h / 2 - 0.5;

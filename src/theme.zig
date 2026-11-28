@@ -14,6 +14,8 @@ pub const canvas = hex(0x111114);
 pub const panel = hex(0x18181d);
 pub const panel_hi = hex(0x23232a);
 pub const border = hex(0x26262d);
+/// Fills the gaps between split panes.
+pub const gutter = hex(0x08080a);
 pub const fg = hex(0xdcdce4);
 pub const muted = hex(0x7a7a86);
 pub const accent = hex(0x8ab4f8);
