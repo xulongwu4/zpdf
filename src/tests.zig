@@ -4,4 +4,5 @@ test {
     _ = @import("recolor.zig");
     _ = @import("hints.zig");
     _ = @import("text.zig");
+    _ = @import("config.zig");
 }

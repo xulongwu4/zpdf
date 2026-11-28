@@ -98,10 +98,12 @@ preview shows the final result, and these keys set its style:
 To edit a text box, double-click it, or press `e` on it in the list. The prompt opens with its
 text and style. The last style is kept for the next text box. An empty text deletes the box.
 
-The fonts are your system's default sans, serif and monospace fonts (what `fc-match sans-serif`,
-`serif` and `monospace` report). Poppler embeds each font used into the PDF when you save, so the
-text looks the same in other viewers. Each font adds its whole font file (often 100 KB to 2 MB) to
-the saved file.
+By default the fonts are the standard PDF fonts Helvetica, Helvetica Bold, Times and Courier. They
+are not embedded, so saving adds almost nothing to the file, and every PDF viewer can show them.
+With `set text-fonts system` (see [Configuration](#configuration)) the fonts are your system's
+default sans, serif and monospace fonts (what `fc-match sans-serif`, `serif` and `monospace`
+report). Poppler then embeds each font used into the PDF when you save, so the text looks the same
+in other viewers, but each font adds its whole font file (often 100 KB to 2 MB) to the saved file.
 
 To move a text box or note, press `m` on it in the list. Then `h` `j` `k` `l` move it 2 pt and
 `H` `J` `K` `L` 20 pt (counts work), Enter keeps the move and Esc cancels it. You can also drag it
@@ -110,6 +112,65 @@ with the mouse.
 Annotations are written into the PDF with `:w` (or `:w <path>` for a copy). A dot after the file
 name in the status bar and in the tab means there are unsaved changes. Closing the last pane of a
 changed file, `o`, `R` and closing the window warn once; repeat the command or add `!` to discard.
+
+## Configuration
+
+zpdf reads `$XDG_CONFIG_HOME/zpdf/zpdfrc` (usually `~/.config/zpdf/zpdfrc`) at startup. The file
+is optional. Each line is a `set`, `map` or `unmap` command, or a comment starting with `#`. Errors are
+reported in a message with the line number, and the rest of the file still applies.
+
+```
+# ~/.config/zpdf/zpdfrc
+# Use the system fonts for free text.
+set text-fonts system
+set text-size 14
+set text-color blue
+set highlight-color #a6e3a1
+set author "Jane Doe"
+# Start with dark pages.
+set recolor
+set zoom 120%
+set nosmooth-scroll
+
+map <C-f> screen-down
+map <C-b> screen-up
+# Quit with x instead of q.
+map x quit
+unmap q
+```
+
+The same commands work at runtime: `:set text-fonts system`, `:map x half-down`. `:set zoom?`
+shows the current value, `:set recolor!` toggles a boolean, and `:set nosmooth-scroll` turns one
+off.
+
+| Option | Values | Default |
+|---|---|---|
+| `text-fonts` | `pdf` (standard PDF fonts, not embedded) or `system` (embedded) | `pdf` |
+| `text-font` | `sans`, `sans-bold`, `serif`, `mono` | `sans` |
+| `text-size` | 6–72 (pt) | 12 |
+| `text-color` | a color | `red` |
+| `highlight-color`, `underline-color`, `strikeout-color`, `note-color` | a color | yellow, blue, red, yellow |
+| `author` | text written as the annotation author | your user name |
+| `recolor` | boolean: start with dark pages | off |
+| `zoom` | `width`, `page` or a percentage such as `120%` | `width` |
+| `smooth-scroll` | boolean | on |
+| `scroll-step` | pixels per `j` / `k` | 64 |
+
+Colors are `red`, `blue`, `green`, `black`, `orange`, `purple`, `yellow`, `white`, `gray`,
+or `#rgb` / `#rrggbb`. The `text-*` options set the style of the next text box; `zoom` applies
+to documents opened afterwards.
+
+`map <key> <action>` binds a key in normal mode. Keys use vim notation: `a`, `<C-d>`,
+`<Space>`, `<CR>`, `<Esc>`, `<Tab>`, `<BS>`, `<Up>`, `<PageDown>`, `<Home>`, `<F1>`, `<lt>`.
+Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-down`, `half-up`,
+`screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
+`zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
+`command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `visual`, `annots`,
+`jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
+`focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
+`close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
+`pane-to-tab`, and `nop` (do nothing). `unmap <key>` disables a key, like `map <key> nop`. Counts work
+with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 
 ## Commands (`:`)
 
@@ -127,6 +188,7 @@ changed file, `o`, `R` and closing the window warn once; repeat the command or a
 | `:close`, `:only` | close this pane / all other panes |
 | `:tabnew [path]`, `:tabclose`, `:tabonly` | new tab / close tab / close other tabs |
 | `:tabnext [n]`, `:tabp`, `:tabfirst`, `:tablast` | switch tabs |
+| `:set <option> [value]`, `:map <key> <action>`, `:unmap <key>` | change settings (see [Configuration](#configuration)) |
 
 ## Layout
 
@@ -138,6 +200,7 @@ changed file, `o`, `R` and closing the window warn once; repeat the command or a
 | `src/text.zig` | page text model: cursor motions and selection rectangles |
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
+| `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |
 | `src/recolor.zig` | dark-mode pixel recolor |
 | `src/hints.zig` | link hint labels |
 | `src/theme.zig` | colors, fonts, CSS |

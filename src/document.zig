@@ -5,6 +5,12 @@ const c = @import("c");
 const layout = @import("layout.zig");
 const recolor = @import("recolor.zig");
 const text_mod = @import("text.zig");
+const config = @import("config.zig");
+
+const default_settings: config.Settings = .{};
+/// User settings (colors, author, free-text fonts); the viewer points this
+/// at its loaded configuration.
+pub var settings: *const config.Settings = &default_settings;
 
 pub const Target = union(enum) {
     /// `top` is in points from the top edge of the page.
@@ -106,21 +112,27 @@ fn dupeTrimmed(gpa: std.mem.Allocator, s: [*c]u8) ![:0]u8 {
     return gpa.dupeSentinel(u8, src, 0);
 }
 
-/// Default colors of created annotations (sRGB).
-pub const highlight_color = [3]u8{ 0xff, 0xd8, 0x4d };
-pub const underline_color = [3]u8{ 0x3d, 0x8b, 0xfd };
-pub const strikeout_color = [3]u8{ 0xe5, 0x48, 0x4d };
-pub const note_color = [3]u8{ 0xff, 0xd8, 0x4d };
-
-/// A free-text face: the system's default font for a generic family.
-/// Poppler embeds the whole font file when the PDF is saved.
-pub const FontFace = struct { generic: [:0]const u8, bold: bool, label: []const u8 };
-pub const text_fonts = [_]FontFace{
-    .{ .generic = "sans-serif", .bold = false, .label = "Sans" },
-    .{ .generic = "sans-serif", .bold = true, .label = "Sans Bold" },
-    .{ .generic = "serif", .bold = false, .label = "Serif" },
-    .{ .generic = "monospace", .bold = false, .label = "Mono" },
+/// A free-text face. With `text-fonts pdf` it is a standard PDF font
+/// (named, not embedded; `pdf_family` is the family pango measures it
+/// with). With `text-fonts system` it is the system's default font for a
+/// generic family, which poppler embeds in full when the PDF is saved.
+pub const FontFace = struct {
+    pdf: [:0]const u8,
+    pdf_family: [:0]const u8,
+    generic: [:0]const u8,
+    bold: bool,
+    label: []const u8,
 };
+pub const text_fonts = [_]FontFace{
+    .{ .pdf = "Helvetica", .pdf_family = "Helvetica", .generic = "sans-serif", .bold = false, .label = "Sans" },
+    .{ .pdf = "Helvetica-Bold", .pdf_family = "Helvetica", .generic = "sans-serif", .bold = true, .label = "Sans Bold" },
+    .{ .pdf = "Times-Roman", .pdf_family = "Times", .generic = "serif", .bold = false, .label = "Serif" },
+    .{ .pdf = "Courier", .pdf_family = "Courier", .generic = "monospace", .bold = false, .label = "Mono" },
+};
+
+fn systemFonts() bool {
+    return settings.text_fonts == .system;
+}
 
 var family_buf: [text_fonts.len][128]u8 = undefined;
 var family_names: [text_fonts.len]?[:0]const u8 = @splat(null);
@@ -148,16 +160,9 @@ fn resolveFamily(f: FontFace, buf: []u8) ?[:0]const u8 {
     const family = c.pango_font_description_get_family(got) orelse return null;
     return std.fmt.bufPrintSentinel(buf, "{s}", .{std.mem.span(family)}, 0) catch null;
 }
-pub const text_colors = [_][3]u8{
-    .{ 0xd9, 0x30, 0x25 }, // red
-    .{ 0x1f, 0x5f, 0xd6 }, // blue
-    .{ 0x1a, 0x7f, 0x37 }, // green
-    .{ 0x00, 0x00, 0x00 }, // black
-    .{ 0xd9, 0x6c, 0x00 }, // orange
-    .{ 0x86, 0x3b, 0xc9 }, // purple
-};
-pub const text_size_min: f64 = 6;
-pub const text_size_max: f64 = 72;
+pub const text_colors = config.text_colors;
+pub const text_size_min = config.text_size_min;
+pub const text_size_max = config.text_size_max;
 /// Free text wraps at this width (points).
 pub const free_text_max_w: f64 = 300;
 
@@ -170,8 +175,10 @@ pub const TextStyle = struct {
         return text_fonts[@min(st.font, text_fonts.len - 1)];
     }
 
+    /// Family pango draws the face with.
     pub fn family(st: TextStyle) [:0]const u8 {
-        return fontFamily(@min(st.font, text_fonts.len - 1));
+        const k = @min(st.font, text_fonts.len - 1);
+        return if (systemFonts()) fontFamily(k) else text_fonts[k].pdf_family;
     }
 
     /// Pango description of the face at `scale` pixels per point.
@@ -225,8 +232,11 @@ fn freeTextStyle(obj: *c.PopplerAnnot) TextStyle {
         if (fd.*.font_name != null) {
             const name = std.mem.span(fd.*.font_name);
             const bold = fd.*.weight >= c.POPPLER_WEIGHT_SEMIBOLD;
-            for (text_fonts, 0..) |f, k| if (f.bold == bold and std.mem.eql(u8, fontFamily(k), name)) {
+            for (text_fonts, 0..) |f, k| if (std.mem.eql(u8, f.pdf, name)) {
                 st.font = k;
+                break;
+            } else for (text_fonts, 0..) |g, j| if (g.bold == bold and std.mem.eql(u8, fontFamily(j), name)) {
+                st.font = j;
                 break;
             };
         }
@@ -241,10 +251,11 @@ fn freeTextStyle(obj: *c.PopplerAnnot) TextStyle {
 
 fn applyStyle(obj: *c.PopplerAnnot, st: TextStyle) void {
     const ft: *c.PopplerAnnotFreeText = @ptrCast(obj);
-    const fd = c.poppler_font_description_new(st.family().ptr);
+    const system = systemFonts();
+    const fd = c.poppler_font_description_new(if (system) st.family().ptr else st.face().pdf.ptr);
     defer c.poppler_font_description_free(fd);
     fd.*.size_pt = st.size;
-    fd.*.weight = if (st.face().bold) c.POPPLER_WEIGHT_BOLD else c.POPPLER_WEIGHT_NORMAL;
+    if (system) fd.*.weight = if (st.face().bold) c.POPPLER_WEIGHT_BOLD else c.POPPLER_WEIGHT_NORMAL;
     c.poppler_annot_free_text_set_font_desc(ft, fd);
     var pc = toPopplerColor(st.color);
     c.poppler_annot_free_text_set_font_color(ft, &pc);
@@ -600,6 +611,11 @@ pub const Document = struct {
     }
 
     fn setAuthor(obj: *c.PopplerAnnot) void {
+        var buf: [130]u8 = undefined;
+        if (settings.author().len > 0) {
+            const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{settings.author()}, 0) catch return;
+            return c.poppler_annot_markup_set_label(@ptrCast(obj), z.ptr);
+        }
         const name = c.g_get_real_name();
         const user = if (name != null and std.mem.span(name).len > 0 and !std.mem.eql(u8, std.mem.span(name), "Unknown")) name else c.g_get_user_name();
         if (user != null) c.poppler_annot_markup_set_label(@ptrCast(obj), user);
@@ -644,9 +660,9 @@ pub const Document = struct {
         } orelse return error.AnnotFailed;
         defer c.g_object_unref(obj);
         setCommon(obj, switch (kind) {
-            .highlight => highlight_color,
-            .underline => underline_color,
-            .strikeout => strikeout_color,
+            .highlight => settings.highlight_color,
+            .underline => settings.underline_color,
+            .strikeout => settings.strikeout_color,
         }, contents);
         c.poppler_page_add_annot(self.pages[i], obj);
     }
@@ -661,7 +677,7 @@ pub const Document = struct {
         const obj: *c.PopplerAnnot = c.poppler_annot_text_new(self.doc, &area) orelse return error.AnnotFailed;
         defer c.g_object_unref(obj);
         c.poppler_annot_text_set_icon(@ptrCast(obj), "Note");
-        setCommon(obj, note_color, contents);
+        setCommon(obj, settings.note_color, contents);
         c.poppler_page_add_annot(self.pages[i], obj);
     }
 

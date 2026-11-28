@@ -79,14 +79,20 @@ pub const Action = enum {
 
 pub const Result = struct { action: Action, count: ?u32 = null };
 
+/// A user key binding; it overrides the built-in meaning of `key`.
+pub const Binding = struct { key: Key, action: Action };
+
 pub const Parser = struct {
     count: ?u32 = null,
     pending_g: bool = false,
     /// After Ctrl+w: the next key is a window command.
     pending_w: bool = false,
+    bindings: []const Binding = &.{},
 
     pub fn reset(self: *Parser) void {
-        self.* = .{};
+        self.count = null;
+        self.pending_g = false;
+        self.pending_w = false;
     }
 
     pub fn feed(self: *Parser, key: Key) Result {
@@ -96,6 +102,13 @@ pub const Parser = struct {
         self.reset();
 
         if (was_w) return .{ .count = count, .action = windowAction(key) };
+        // gt, gT and gg keep working whatever t, T and g are bound to; a
+        // digit after a count stays part of the count.
+        const g_seq = was_g and !key.ctrl and (key.char == 't' or key.char == 'T' or key.char == 'g');
+        const in_count = count != null and !key.ctrl and key.special == null and key.char >= '0' and key.char <= '9';
+        if (!g_seq and !in_count) for (self.bindings) |b| if (std.meta.eql(b.key, key)) {
+            return .{ .count = count, .action = b.action };
+        };
         if (key.ctrl and key.char == 'w') {
             self.pending_w = true;
             self.count = count;
@@ -259,6 +272,8 @@ pub const Command = union(enum) {
     fullscreen,
     reload: bool,
     annots,
+    /// A zpdfrc line: set, map or unmap.
+    config: []const u8,
 };
 
 pub fn parseCommand(line: []const u8) Command {
@@ -322,6 +337,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "fs", "fullscreen" })) return .fullscreen;
     if (eq(name, &.{ "reload", "r" })) return .{ .reload = force };
     if (eq(name, &.{ "annots", "annotations", "notes" })) return .annots;
+    if (eq(word, &.{ "set", "se", "map", "nmap", "noremap", "nnoremap", "unmap", "nunmap" })) return .{ .config = s };
     return .unknown;
 }
 

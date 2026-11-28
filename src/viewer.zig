@@ -8,11 +8,11 @@ const input = @import("input.zig");
 const hints = @import("hints.zig");
 const docmod = @import("document.zig");
 const pagetext = @import("text.zig");
+const config = @import("config.zig");
 const Document = docmod.Document;
 
 const pi = std.math.pi;
 const bar_h: f64 = 30;
-const step_px: f64 = 64;
 /// Largest page surface we render, in device pixels; beyond it pages are upscaled.
 const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
@@ -182,6 +182,7 @@ pub const Viewer = struct {
 
     mode: Mode = .normal,
     parser: input.Parser = .{},
+    cfg: config.Config = .{},
     line: [2048]u8 = undefined,
     line_len: usize = 0,
 
@@ -305,8 +306,72 @@ pub const Viewer = struct {
         connect(win, "close-request", &onCloseRequest, v);
 
         connect(win, "destroy", &onDestroy, v);
+        v.loadConfig();
         if (!v.newTab(null)) return error.OutOfMemory;
         return v;
+    }
+
+    /// Reads $XDG_CONFIG_HOME/zpdf/zpdfrc (or ~/.config/zpdf/zpdfrc) when present.
+    fn loadConfig(v: *Viewer) void {
+        docmod.settings = &v.cfg.settings;
+        defer v.useSettings();
+        var buf: [4096]u8 = undefined;
+        const xdg = c.g_getenv("XDG_CONFIG_HOME");
+        const home = c.g_get_home_dir();
+        const path = config.defaultPath(&buf, if (xdg != null) std.mem.span(xdg) else null, if (home != null) std.mem.span(home) else null) orelse return;
+        if (c.g_file_test(path.ptr, c.G_FILE_TEST_EXISTS) == 0) return;
+        var data: [*c]u8 = null;
+        var len: usize = 0;
+        var err: ?*c.GError = null;
+        if (c.g_file_get_contents(path.ptr, @ptrCast(&data), &len, &err) == 0) {
+            v.toast("Cannot read {s}: {s}", .{ path, if (err) |e| std.mem.span(e.message) else "?" });
+            if (err) |e| c.g_error_free(e);
+            return;
+        }
+        defer c.g_free(data);
+        const r = config.load(&v.cfg, data[0..len]);
+        if (r.errors == 1) v.toast("zpdfrc:{d}: {s}", .{ r.first_line, r.first_msg });
+        if (r.errors > 1) v.toast("zpdfrc:{d}: {s} (+{d} more)", .{ r.first_line, r.first_msg, r.errors - 1 });
+    }
+
+    /// Copies the loaded settings into the live state.
+    fn useSettings(v: *Viewer) void {
+        const st = &v.cfg.settings;
+        v.parser.bindings = v.cfg.bindings();
+        v.dark = st.recolor;
+        v.text_style = .{ .font = st.text_font, .size = st.text_size, .color = st.text_color };
+    }
+
+    /// `:set`, `:map` and `:unmap` typed at the command line.
+    fn applyConfig(v: *Viewer, line: []const u8) void {
+        const st = &v.cfg.settings;
+        switch (v.cfg.apply(line)) {
+            .none => {},
+            .err => |msg| v.toast("{s}: {s}", .{ msg, line }),
+            .bindings => {
+                v.parser.bindings = v.cfg.bindings();
+                v.toast("Key bindings updated", .{});
+            },
+            .show => |o| v.showOption(o),
+            .set => |o| {
+                switch (o) {
+                    .text_font => v.text_style.font = st.text_font,
+                    .text_size => v.text_style.size = st.text_size,
+                    .text_color => v.text_style.color = st.text_color,
+                    .recolor => v.dark = st.recolor,
+                    else => {},
+                }
+                v.showOption(o);
+                v.queueDraw();
+            },
+        }
+    }
+
+    fn showOption(v: *Viewer, o: config.Option) void {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        v.cfg.format(o, &w);
+        v.toast("{s}", .{w.buffered()});
     }
 
     pub fn destroy(v: *Viewer) void {
@@ -467,6 +532,13 @@ pub const Viewer = struct {
             p.zoom_mode = o.zoom_mode;
             p.zoom_pct = o.zoom_pct;
             p.tab = o.tab;
+        } else switch (v.cfg.settings.zoom) {
+            .width => p.zoom_mode = .fit_width,
+            .page => p.zoom_mode = .fit_page,
+            .pct => |pct| {
+                p.zoom_mode = .custom;
+                p.zoom_pct = std.math.clamp(pct, zoom_min, zoom_max);
+            },
         }
         return p;
     }
@@ -889,7 +961,7 @@ pub const Viewer = struct {
         v.p.tx = std.math.clamp(x, 0, m[0]);
         v.p.ty = std.math.clamp(y, 0, m[1]);
         // Long jumps are instant; easing across many pages only blurs.
-        if (animate and @abs(v.p.ty - v.p.sy) < v.p.vh * 2) {
+        if (animate and v.cfg.settings.smooth_scroll and @abs(v.p.ty - v.p.sy) < v.p.vh * 2) {
             if (v.tick_id == 0) {
                 v.last_frame = 0;
                 v.tick_id = c.gtk_widget_add_tick_callback(v.area, &onTick, v, null);
@@ -1054,10 +1126,10 @@ pub const Viewer = struct {
                 v.p.matches.clearRetainingCapacity();
                 v.p.match_idx = null;
             },
-            .scroll_down => v.scrollBy(0, step_px * nf, true),
-            .scroll_up => v.scrollBy(0, -step_px * nf, true),
-            .scroll_left => v.scrollBy(-step_px * nf, 0, true),
-            .scroll_right => v.scrollBy(step_px * nf, 0, true),
+            .scroll_down => v.scrollBy(0, v.cfg.settings.scroll_step * nf, true),
+            .scroll_up => v.scrollBy(0, -v.cfg.settings.scroll_step * nf, true),
+            .scroll_left => v.scrollBy(-v.cfg.settings.scroll_step * nf, 0, true),
+            .scroll_right => v.scrollBy(v.cfg.settings.scroll_step * nf, 0, true),
             .half_down => v.scrollBy(0, v.p.vh / 2 * nf, true),
             .half_up => v.scrollBy(0, -v.p.vh / 2 * nf, true),
             .screen_down => v.scrollBy(0, (v.p.vh - 48) * nf, true),
@@ -1229,6 +1301,7 @@ pub const Viewer = struct {
             .outline => v.openOutline(),
             .fullscreen => v.toggleFullscreen(),
             .reload => |force| if (v.allowDiscard(v.reloadLoses(), force, ":reload!")) v.reload(),
+            .config => |line| v.applyConfig(line),
         }
     }
 
@@ -2421,7 +2494,7 @@ pub const Viewer = struct {
         cy = @max(8, cy);
         cardBg(cr, cx, cy, cw, ch, 10);
         c.cairo_arc(cr, cx + 20, cy + 22, 4.5, 0, 2 * pi);
-        setRgb8(cr, a.color orelse docmod.note_color);
+        setRgb8(cr, a.color orelse docmod.settings.note_color);
         c.cairo_fill(cr);
         _ = drawText(cr, a.kind.label(), v.f_bold, cx + 32, cy + 22, theme.fg, 1, null);
         var pbuf: [24]u8 = undefined;
@@ -2478,7 +2551,7 @@ pub const Viewer = struct {
                 c.cairo_fill(cr);
             }
             c.cairo_arc(cr, x0 + 30, ry + 20, 4.5, 0, 2 * pi);
-            setRgb8(cr, a.color orelse docmod.note_color);
+            setRgb8(cr, a.color orelse docmod.settings.note_color);
             c.cairo_fill(cr);
             _ = drawText(cr, a.kind.label(), v.f_bold, x0 + 42, ry + 20, theme.fg, if (selected) 1 else 0.85, null);
             var pbuf: [24]u8 = undefined;
@@ -3010,7 +3083,7 @@ fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) 
     if ((state & c.GDK_CONTROL_MASK) != 0) {
         v.setZoom(v.p.zoom_pct * @exp(-dy * @as(f64, if (wheel) 0.1 else 0.01)));
     } else if (wheel) {
-        v.scrollBy(dx * step_px * 1.25, dy * step_px * 1.25, true);
+        v.scrollBy(dx * v.cfg.settings.scroll_step * 1.25, dy * v.cfg.settings.scroll_step * 1.25, true);
     } else {
         v.scrollBy(dx, dy, false);
     }
