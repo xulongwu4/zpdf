@@ -112,14 +112,42 @@ pub const underline_color = [3]u8{ 0x3d, 0x8b, 0xfd };
 pub const strikeout_color = [3]u8{ 0xe5, 0x48, 0x4d };
 pub const note_color = [3]u8{ 0xff, 0xd8, 0x4d };
 
-/// A standard PDF font usable in free text, and the installed family that matches its metrics.
-pub const FontFace = struct { pdf: [:0]const u8, family: [:0]const u8, bold: bool, label: []const u8 };
+/// A free-text face: the system's default font for a generic family.
+/// Poppler embeds the whole font file when the PDF is saved.
+pub const FontFace = struct { generic: [:0]const u8, bold: bool, label: []const u8 };
 pub const text_fonts = [_]FontFace{
-    .{ .pdf = "Helvetica", .family = "Helvetica", .bold = false, .label = "Sans" },
-    .{ .pdf = "Helvetica-Bold", .family = "Helvetica", .bold = true, .label = "Sans Bold" },
-    .{ .pdf = "Times-Roman", .family = "Times", .bold = false, .label = "Serif" },
-    .{ .pdf = "Courier", .family = "Courier", .bold = false, .label = "Mono" },
+    .{ .generic = "sans-serif", .bold = false, .label = "Sans" },
+    .{ .generic = "sans-serif", .bold = true, .label = "Sans Bold" },
+    .{ .generic = "serif", .bold = false, .label = "Serif" },
+    .{ .generic = "monospace", .bold = false, .label = "Mono" },
 };
+
+var family_buf: [text_fonts.len][128]u8 = undefined;
+var family_names: [text_fonts.len]?[:0]const u8 = @splat(null);
+
+/// Installed family that fontconfig picks for face `k` (looked up once).
+pub fn fontFamily(k: usize) [:0]const u8 {
+    if (family_names[k]) |name| return name;
+    const f = text_fonts[k];
+    const name = resolveFamily(f, &family_buf[k]) orelse f.generic;
+    family_names[k] = name;
+    return name;
+}
+
+fn resolveFamily(f: FontFace, buf: []u8) ?[:0]const u8 {
+    const map = c.pango_cairo_font_map_get_default() orelse return null;
+    const ctx = c.pango_font_map_create_context(map) orelse return null;
+    defer c.g_object_unref(ctx);
+    const want = c.pango_font_description_from_string(f.generic.ptr) orelse return null;
+    defer c.pango_font_description_free(want);
+    c.pango_font_description_set_weight(want, if (f.bold) c.PANGO_WEIGHT_BOLD else c.PANGO_WEIGHT_NORMAL);
+    const font = c.pango_font_map_load_font(map, ctx, want) orelse return null;
+    defer c.g_object_unref(font);
+    const got = c.pango_font_describe(font) orelse return null;
+    defer c.pango_font_description_free(got);
+    const family = c.pango_font_description_get_family(got) orelse return null;
+    return std.fmt.bufPrintSentinel(buf, "{s}", .{std.mem.span(family)}, 0) catch null;
+}
 pub const text_colors = [_][3]u8{
     .{ 0xd9, 0x30, 0x25 }, // red
     .{ 0x1f, 0x5f, 0xd6 }, // blue
@@ -142,12 +170,15 @@ pub const TextStyle = struct {
         return text_fonts[@min(st.font, text_fonts.len - 1)];
     }
 
+    pub fn family(st: TextStyle) [:0]const u8 {
+        return fontFamily(@min(st.font, text_fonts.len - 1));
+    }
+
     /// Pango description of the face at `scale` pixels per point.
     pub fn pangoFont(st: TextStyle, scale: f64) ?*c.PangoFontDescription {
         const fd = c.pango_font_description_new() orelse return null;
-        const f = st.face();
-        c.pango_font_description_set_family(fd, f.family.ptr);
-        c.pango_font_description_set_weight(fd, if (f.bold) c.PANGO_WEIGHT_BOLD else c.PANGO_WEIGHT_NORMAL);
+        c.pango_font_description_set_family(fd, st.family().ptr);
+        c.pango_font_description_set_weight(fd, if (st.face().bold) c.PANGO_WEIGHT_BOLD else c.PANGO_WEIGHT_NORMAL);
         c.pango_font_description_set_absolute_size(fd, st.size * scale * c.PANGO_SCALE);
         return fd;
     }
@@ -193,8 +224,10 @@ fn freeTextStyle(obj: *c.PopplerAnnot) TextStyle {
         defer c.poppler_font_description_free(fd);
         if (fd.*.font_name != null) {
             const name = std.mem.span(fd.*.font_name);
-            for (text_fonts, 0..) |f, k| if (std.mem.eql(u8, f.pdf, name)) {
+            const bold = fd.*.weight >= c.POPPLER_WEIGHT_SEMIBOLD;
+            for (text_fonts, 0..) |f, k| if (f.bold == bold and std.mem.eql(u8, fontFamily(k), name)) {
                 st.font = k;
+                break;
             };
         }
         if (fd.*.size_pt > 0) st.size = fd.*.size_pt;
@@ -208,9 +241,10 @@ fn freeTextStyle(obj: *c.PopplerAnnot) TextStyle {
 
 fn applyStyle(obj: *c.PopplerAnnot, st: TextStyle) void {
     const ft: *c.PopplerAnnotFreeText = @ptrCast(obj);
-    const fd = c.poppler_font_description_new(st.face().pdf.ptr);
+    const fd = c.poppler_font_description_new(st.family().ptr);
     defer c.poppler_font_description_free(fd);
     fd.*.size_pt = st.size;
+    fd.*.weight = if (st.face().bold) c.POPPLER_WEIGHT_BOLD else c.POPPLER_WEIGHT_NORMAL;
     c.poppler_annot_free_text_set_font_desc(ft, fd);
     var pc = toPopplerColor(st.color);
     c.poppler_annot_free_text_set_font_color(ft, &pc);

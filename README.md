@@ -98,6 +98,11 @@ preview shows the final result, and these keys set its style:
 To edit a text box, double-click it, or press `e` on it in the list. The prompt opens with its
 text and style. The last style is kept for the next text box. An empty text deletes the box.
 
+The fonts are your system's default sans, serif and monospace fonts (what `fc-match sans-serif`,
+`serif` and `monospace` report). Poppler embeds each font used into the PDF when you save, so the
+text looks the same in other viewers. Each font adds its whole font file (often 100 KB to 2 MB) to
+the saved file.
+
 To move a text box or note, press `m` on it in the list. Then `h` `j` `k` `l` move it 2 pt and
 `H` `J` `K` `L` 20 pt (counts work), Enter keeps the move and Esc cancels it. You can also drag it
 with the mouse.

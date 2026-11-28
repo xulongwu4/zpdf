@@ -2384,11 +2384,19 @@ pub const Viewer = struct {
         defer c.g_object_unref(lay);
         c.pango_layout_set_width(lay, @intFromFloat((docmod.free_text_max_w - 6) * ppu * c.PANGO_SCALE));
         c.pango_layout_set_wrap(lay, c.PANGO_WRAP_WORD_CHAR);
-        c.pango_layout_set_line_spacing(lay, 0.87);
         c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(st.color[0])) / 255, @as(f64, @floatFromInt(st.color[1])) / 255, @as(f64, @floatFromInt(st.color[2])) / 255, if (empty) 0.35 else 1);
-        // Poppler puts the first baseline about 0.27 em lower than Pango does.
-        c.cairo_move_to(cr, bx, by + 0.27 * st.size * ppu);
-        c.pango_cairo_show_layout(cr, lay);
+        // Poppler puts baseline k one font size below baseline k - 1, the
+        // first one a font size below the top, whatever the font's metrics.
+        const iter = c.pango_layout_get_iter(lay) orelse return;
+        defer c.pango_layout_iter_free(iter);
+        var k: f64 = 1;
+        while (true) : (k += 1) {
+            var lr: c.PangoRectangle = undefined;
+            c.pango_layout_iter_get_line_extents(iter, null, &lr);
+            c.cairo_move_to(cr, bx + @as(f64, @floatFromInt(lr.x)) / c.PANGO_SCALE, by + k * st.size * ppu);
+            c.pango_cairo_show_layout_line(cr, c.pango_layout_iter_get_line_readonly(iter));
+            if (c.pango_layout_iter_next_line(iter) == 0) break;
+        }
         dashed(cr, bx - 3, by - 3, box.w * ppu + 6, box.h * ppu + 6, theme.accent);
     }
 
