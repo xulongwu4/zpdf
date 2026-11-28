@@ -34,10 +34,20 @@ const NoteTarget = union(enum) {
     markup: struct { sel: Sel, kind: docmod.MarkupKind },
     sticky: PagePoint,
     free_text: PagePoint,
-    edit: AnnotRef,
+    edit: Edit,
 };
 
 /// An annotation being dragged or nudged; `x`, `y` is its top-left in page points.
+/// An annotation whose comment or text is being edited.
+const Edit = struct {
+    ref: AnnotRef,
+    /// Opened from the annotations panel, which it returns to.
+    panel: bool,
+};
+
+/// A free text or note being dragged. Poppler hides it while it moves: the
+/// page is rendered once without it and `sprite` (its pixels) is drawn at the
+/// moving position, so no page re-render happens per step.
 const Move = struct {
     buf: *Buffer,
     obj: *c.PopplerAnnot,
@@ -48,9 +58,14 @@ const Move = struct {
     h: f64,
     ox: f64,
     oy: f64,
-    was_dirty: bool,
     /// Started from the annotations panel, which it returns to.
     panel: bool,
+    flags: c.PopplerAnnotFlag,
+    sprite: ?*c.cairo_surface_t = null,
+    sprite_scale: f64 = 1,
+    /// Sprite origin relative to the annotation's top-left corner, in points.
+    sprite_dx: f64 = 0,
+    sprite_dy: f64 = 0,
 };
 
 const Cursor = enum { default, text, move };
@@ -1635,7 +1650,7 @@ pub const Viewer = struct {
 
     fn cancelNote(v: *Viewer) void {
         v.mode = switch (v.note) {
-            .edit => .annots,
+            .edit => |e| if (e.panel) .annots else .normal,
             .markup => .visual,
             else => .normal,
         };
@@ -1646,7 +1661,7 @@ pub const Viewer = struct {
     fn isTextNote(v: *Viewer) bool {
         return switch (v.note) {
             .free_text => true,
-            .edit => |ref| if (v.doc()) |l| (if (v.annotAt(l, ref)) |a| a.kind == .free_text else false) else false,
+            .edit => |e| if (v.doc()) |l| (if (v.annotAt(l, e.ref)) |a| a.kind == .free_text else false) else false,
             else => false,
         };
     }
@@ -1675,20 +1690,20 @@ pub const Viewer = struct {
                 v.annotChanged(l, p.page);
                 v.toast("Text added  \u{00b7}  :w to save", .{});
             },
-            .edit => |ref| {
+            .edit => |e| {
+                const ref = e.ref;
+                v.mode = if (e.panel) .annots else .normal;
                 const a = v.annotAt(l, ref) orelse return;
                 if (a.kind == .free_text) {
-                    v.mode = .annots;
-                    if (s.len == 0) return v.deleteAnnot(l);
+                    if (s.len == 0) return v.removeAnnot(l, ref);
                     l.buf.doc.updateFreeText(a.*, v.text_style, s);
                     v.annotChanged(l, ref.page);
-                    v.rebuildAnnotList();
+                    if (e.panel) v.rebuildAnnotList();
                     return v.toast("Text updated", .{});
                 }
                 l.buf.doc.setContents(a.*, s);
                 v.annotChanged(l, ref.page);
-                v.rebuildAnnotList();
-                v.mode = .annots;
+                if (e.panel) v.rebuildAnnotList();
                 v.toast("{s}", .{if (s.len > 0) "Comment updated" else "Comment removed"});
             },
         }
@@ -1757,18 +1772,7 @@ pub const Viewer = struct {
             'g' => next = 0,
             'G' => next = n - 1,
             'l', 'o', ' ' => return v.followAnnot(),
-            'e', 'c' => {
-                const ref = v.annot_list.items[sel];
-                const a = v.annotAt(l, ref) orelse return;
-                if (a.style) |st| v.text_style = st;
-                v.note = .{ .edit = ref };
-                v.beginLine(.note);
-                var len = @min(a.contents.len, v.line.len);
-                while (len > 0 and !std.unicode.utf8ValidateSlice(a.contents[0..len])) len -= 1;
-                @memcpy(v.line[0..len], a.contents[0..len]);
-                v.line_len = len;
-                return;
-            },
+            'e', 'c' => return v.editAnnot(l, v.annot_list.items[sel], true),
             'd', 'x' => return v.deleteAnnot(l),
             'm' => {
                 const ref = v.annot_list.items[sel];
@@ -1796,14 +1800,30 @@ pub const Viewer = struct {
     }
 
     fn deleteAnnot(v: *Viewer, l: *Loaded) void {
-        const ref = v.annot_list.items[v.annot_sel];
+        v.removeAnnot(l, v.annot_list.items[v.annot_sel]);
+        v.rebuildAnnotList();
+        if (v.annot_list.items.len == 0) v.mode = .normal;
+    }
+
+    fn removeAnnot(v: *Viewer, l: *Loaded, ref: AnnotRef) void {
         const a = v.annotAt(l, ref) orelse return;
         const kind = a.kind;
         l.buf.doc.removeAnnot(a.*);
         v.annotChanged(l, ref.page);
-        v.rebuildAnnotList();
-        if (v.annot_list.items.len == 0) v.mode = .normal;
         v.toast("{s} deleted", .{kind.label()});
+    }
+
+    /// Opens the prompt on the comment (or text, for free text) of `ref`.
+    fn editAnnot(v: *Viewer, l: *Loaded, ref: AnnotRef, panel: bool) void {
+        const a = v.annotAt(l, ref) orelse return;
+        if (a.style) |st| v.text_style = st;
+        v.note = .{ .edit = .{ .ref = ref, .panel = panel } };
+        v.beginLine(.note);
+        var len = @min(a.contents.len, v.line.len);
+        while (len > 0 and !std.unicode.utf8ValidateSlice(a.contents[0..len])) len -= 1;
+        @memcpy(v.line[0..len], a.contents[0..len]);
+        v.line_len = len;
+        v.queueDraw();
     }
 
     /// Page coordinates (points) under the widget point (x, y), if on a page.
@@ -1835,10 +1855,74 @@ pub const Viewer = struct {
             .h = a.rect.h,
             .ox = a.rect.x,
             .oy = a.rect.y,
-            .was_dirty = l.buf.dirty,
             .panel = panel,
+            .flags = c.poppler_annot_get_flags(a.obj),
         };
+        const m = &v.moving.?;
+        v.makeSprite(l, m);
+        v.renderNow(m.buf, m.page);
         return true;
+    }
+
+    /// Hides the annotation and keeps its pixels as a transparent sprite: the
+    /// difference between page renders with and without it.
+    fn makeSprite(v: *Viewer, l: *Loaded, m: *Move) void {
+        const scale = v.renderScale(l, m.page);
+        const x0 = @floor(m.x * scale) - 2;
+        const y0 = @floor(m.y * scale) - 2;
+        const w: c_int = @intFromFloat(@ceil(m.w * scale) + 4);
+        const h: c_int = @intFromFloat(@ceil(m.h * scale) + 4);
+        const with = v.renderCrop(l, m.page, scale, x0, y0, w, h);
+        c.poppler_annot_set_flags(m.obj, m.flags | c.POPPLER_ANNOT_FLAG_HIDDEN);
+        const without = v.renderCrop(l, m.page, scale, x0, y0, w, h);
+        defer for ([_]?*c.cairo_surface_t{ with, without }) |x| if (x) |sf| c.cairo_surface_destroy(sf);
+        const fg = with orelse return;
+        const bg = without orelse return;
+        const stride: usize = @intCast(c.cairo_image_surface_get_stride(fg));
+        const n = stride * @as(usize, @intCast(h));
+        const a = c.cairo_image_surface_get_data(fg)[0..n];
+        const b = c.cairo_image_surface_get_data(bg)[0..n];
+        // Alpha follows how far each pixel is from the background, relative
+        // to the strongest difference (the annotation's solid color).
+        var peak: u32 = 1;
+        var k: usize = 0;
+        while (k < n) : (k += 4) peak = @max(peak, pixelDiff(a[k..][0..4], b[k..][0..4]));
+        k = 0;
+        while (k < n) : (k += 4) {
+            const alpha = @min(255, pixelDiff(a[k..][0..4], b[k..][0..4]) * 255 / peak);
+            for (0..3) |ch| a[k + ch] = @intCast(@as(u32, a[k + ch]) * alpha / 255);
+            a[k + 3] = @intCast(alpha);
+        }
+        c.cairo_surface_mark_dirty(fg);
+        m.sprite = c.cairo_surface_reference(fg);
+        m.sprite_scale = scale;
+        m.sprite_dx = x0 / scale - m.x;
+        m.sprite_dy = y0 / scale - m.y;
+    }
+
+    /// Part of page `i` rendered at `scale`, starting at pixel (x0, y0).
+    fn renderCrop(v: *Viewer, l: *Loaded, i: usize, scale: f64, x0: f64, y0: f64, w: c_int, h: c_int) ?*c.cairo_surface_t {
+        const page = l.buf.doc.render(i, scale, v.dark) orelse return null;
+        defer c.cairo_surface_destroy(page);
+        const out = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, w, h) orelse return null;
+        const cr = c.cairo_create(out);
+        c.cairo_set_source_surface(cr, page, -x0, -y0);
+        c.cairo_paint(cr);
+        c.cairo_destroy(cr);
+        c.cairo_surface_flush(out);
+        return out;
+    }
+
+    /// Re-renders page `i` right away in every pane of `buf` that has it
+    /// cached, so the old image is never shown after a change.
+    fn renderNow(v: *Viewer, buf: *Buffer, i: usize) void {
+        for (v.panes.items) |q| if (q.loaded) |*ql| if (ql.buf == buf) if (ql.cache[i]) |*e| {
+            const scale = v.renderScale(ql, i);
+            const surf = buf.doc.render(i, scale, v.dark) orelse continue;
+            c.cairo_surface_destroy(e.surface);
+            e.* = .{ .surface = surf, .scale = scale, .dark = v.dark };
+        };
+        v.queueDraw();
     }
 
     fn moveTo(v: *Viewer, x: f64, y: f64) void {
@@ -1849,8 +1933,7 @@ pub const Viewer = struct {
         if (nx == m.x and ny == m.y) return;
         m.x = nx;
         m.y = ny;
-        m.buf.doc.moveAnnot(m.page, m.obj, nx, ny);
-        v.bufChanged(m.buf, m.page);
+        v.queueDraw();
     }
 
     /// Ends a move, keeping the new position or restoring the old one.
@@ -1858,12 +1941,14 @@ pub const Viewer = struct {
         const m = v.moving orelse return;
         v.moving = null;
         defer c.g_object_unref(m.obj);
+        if (m.sprite) |sp| c.cairo_surface_destroy(sp);
         const moved = m.x != m.ox or m.y != m.oy;
-        if (!keep and moved) {
-            m.buf.doc.moveAnnot(m.page, m.obj, m.ox, m.oy);
+        c.poppler_annot_set_flags(m.obj, m.flags);
+        if (keep and moved) {
+            m.buf.doc.moveAnnot(m.page, m.obj, m.x, m.y);
             v.bufChanged(m.buf, m.page);
-            m.buf.dirty = m.was_dirty;
         }
+        v.renderNow(m.buf, m.page);
         if (v.mode != .move) return;
         if (!m.panel) {
             v.mode = .normal;
@@ -2175,6 +2260,18 @@ pub const Viewer = struct {
                 need_render = true;
             }
 
+            if (v.moving) |m| if (m.buf == l.buf and m.page == i) if (m.sprite) |sp| {
+                c.cairo_save(cr);
+                c.cairo_rectangle(cr, x, y, r.w, r.h);
+                c.cairo_clip(cr);
+                c.cairo_translate(cr, x + (m.x + m.sprite_dx) * ppu, y + (m.y + m.sprite_dy) * ppu);
+                const f = ppu / m.sprite_scale;
+                c.cairo_scale(cr, f, f);
+                c.cairo_set_source_surface(cr, sp, 0, 0);
+                c.cairo_paint(cr);
+                c.cairo_restore(cr);
+            };
+
             for (v.p.matches.items, 0..) |m, mi| {
                 if (m.page != i) continue;
                 const current = v.p.match_idx == mi;
@@ -2254,7 +2351,8 @@ pub const Viewer = struct {
     fn textTarget(v: *Viewer, l: *Loaded) ?TextTarget {
         return switch (v.note) {
             .free_text => |p| .{ .page = p.page, .x = p.x, .y = p.y, .old = null },
-            .edit => |ref| {
+            .edit => |e| {
+                const ref = e.ref;
                 const a = v.annotAt(l, ref) orelse return null;
                 if (a.kind != .free_text) return null;
                 return .{ .page = ref.page, .x = a.rect.x, .y = a.rect.y, .old = a.rect };
@@ -2782,6 +2880,12 @@ fn dashed(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, col: theme.Rgb) void {
     c.cairo_set_dash(cr, null, 0, 0);
 }
 
+fn pixelDiff(a: *const [4]u8, b: *const [4]u8) u32 {
+    var d: u32 = 0;
+    for (0..3) |ch| d = @max(d, @as(u32, @abs(@as(i32, a[ch]) - @as(i32, b[ch]))));
+    return d;
+}
+
 /// Card background: shadow, fill and hairline border.
 fn cardBg(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
     c.cairo_set_source_rgba(cr, 0, 0, 0, 0.4);
@@ -3025,7 +3129,7 @@ fn onCloseRequest(_: ?*anyopaque, data: c.gpointer) callconv(.c) c.gboolean {
     return @intFromBool(!v.confirm(v.wouldLose(), false, "close again"));
 }
 
-fn onClick(_: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
+fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.sel_drag) return;
     if (v.tabs.items.len > 1 and y < tab_h) {
@@ -3040,6 +3144,7 @@ fn onClick(_: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(
     const p = v.paneAt(x, y) orelse return;
     if (v.mode != .normal or p != v.p) return;
     const l = v.doc() orelse return;
+    if (n_press == 2) if (v.movableAt(x - p.x, y - p.y)) |ref| return v.editAnnot(l, ref, false);
     const dx = x - p.x + p.sx;
     const dy = y - p.y + p.sy;
     const i = l.lay.pageAt(dy);

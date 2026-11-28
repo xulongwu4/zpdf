@@ -38,6 +38,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `A` | annotation list |
 | right click | add a sticky note at the pointer |
 | shift + right click | add free text at the pointer |
+| double click | edit a text box or note |
 | `?` | help card |
 | `q` | close the pane; quits after the last one |
 
@@ -94,8 +95,8 @@ preview shows the final result, and these keys set its style:
 | `^+` `^-`, Up Down | font size (6–72 pt) |
 | Enter, Esc | save, cancel |
 
-The last style is kept for the next text box. Editing with `e` reuses the box's style. An empty
-text deletes the box.
+To edit a text box, double-click it, or press `e` on it in the list. The prompt opens with its
+text and style. The last style is kept for the next text box. An empty text deletes the box.
 
 To move a text box or note, press `m` on it in the list. Then `h` `j` `k` `l` move it 2 pt and
 `H` `J` `K` `L` 20 pt (counts work), Enter keeps the move and Esc cancels it. You can also drag it
