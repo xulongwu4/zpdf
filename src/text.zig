@@ -1,0 +1,274 @@
+//! Glyph boxes of one page, grouped into lines, with vim-style cursor
+//! motions and selection geometry. Pure, no GTK.
+
+const std = @import("std");
+const Rect = @import("layout.zig").Rect;
+
+/// One code point of the page text and its box in top-left page points.
+pub const Char = struct { rect: Rect, cp: u21 };
+
+/// Chars `start..end` (end exclusive) and the box around their glyphs.
+pub const Line = struct { start: usize, end: usize, rect: Rect };
+
+fn isSpace(cp: u21) bool {
+    return cp == ' ' or cp == '\n' or cp == '\r' or cp == '\t' or cp == 0xa0;
+}
+
+fn unite(a: ?Rect, b: Rect) Rect {
+    const r = a orelse return b;
+    const x = @min(r.x, b.x);
+    const y = @min(r.y, b.y);
+    return .{ .x = x, .y = y, .w = @max(r.x + r.w, b.x + b.w) - x, .h = @max(r.y + r.h, b.y + b.h) - y };
+}
+
+pub const PageText = struct {
+    chars: []Char,
+    lines: []Line,
+    line_of: []u32,
+
+    /// Takes ownership of `chars`, which must come from `gpa`.
+    pub fn init(gpa: std.mem.Allocator, chars: []Char) !PageText {
+        errdefer gpa.free(chars);
+        var lines: std.ArrayList(Line) = .empty;
+        errdefer lines.deinit(gpa);
+        var start: usize = 0;
+        var box: ?Rect = null;
+        for (chars, 0..) |ch, i| {
+            if (i > start) {
+                const prev = chars[i - 1].cp;
+                const cy = ch.rect.y + ch.rect.h / 2;
+                // A newline ends the line; so does a glyph outside the line's band.
+                const jump = if (box) |b| !isSpace(ch.cp) and (cy < b.y or cy > b.y + b.h) else false;
+                if (prev == '\n' or jump) {
+                    try lines.append(gpa, .{ .start = start, .end = i, .rect = box orelse chars[start].rect });
+                    start = i;
+                    box = null;
+                }
+            }
+            if (!isSpace(ch.cp)) box = unite(box, ch.rect);
+        }
+        if (start < chars.len) try lines.append(gpa, .{ .start = start, .end = chars.len, .rect = box orelse chars[start].rect });
+
+        const line_of = try gpa.alloc(u32, chars.len);
+        errdefer gpa.free(line_of);
+        for (lines.items, 0..) |ln, li| @memset(line_of[ln.start..ln.end], @intCast(li));
+        return .{ .chars = chars, .lines = try lines.toOwnedSlice(gpa), .line_of = line_of };
+    }
+
+    pub fn deinit(self: *PageText, gpa: std.mem.Allocator) void {
+        gpa.free(self.chars);
+        gpa.free(self.lines);
+        gpa.free(self.line_of);
+    }
+
+    fn word(self: PageText, i: usize) bool {
+        return !isSpace(self.chars[i].cp);
+    }
+
+    fn newline(self: PageText, i: usize) bool {
+        return self.chars[i].cp == '\n';
+    }
+
+    pub fn right(self: PageText, i: usize) usize {
+        var j = i + 1;
+        while (j < self.chars.len and self.newline(j)) j += 1;
+        return if (j < self.chars.len) j else i;
+    }
+
+    pub fn left(self: PageText, i: usize) usize {
+        var j = i;
+        while (j > 0) {
+            j -= 1;
+            if (!self.newline(j)) return j;
+        }
+        return i;
+    }
+
+    /// Start of the next word (vim `w`).
+    pub fn wordForward(self: PageText, i: usize) usize {
+        const n = self.chars.len;
+        var j = i;
+        while (j < n and self.word(j)) j += 1;
+        while (j < n and !self.word(j)) j += 1;
+        return if (j < n) j else i;
+    }
+
+    /// Start of the current or previous word (vim `b`).
+    pub fn wordBackward(self: PageText, i: usize) usize {
+        if (i == 0) return 0;
+        var j = i - 1;
+        while (j > 0 and !self.word(j)) j -= 1;
+        while (j > 0 and self.word(j - 1)) j -= 1;
+        return if (self.word(j)) j else i;
+    }
+
+    /// End of the current or next word (vim `e`).
+    pub fn wordEnd(self: PageText, i: usize) usize {
+        const n = self.chars.len;
+        var j = i + 1;
+        while (j < n and !self.word(j)) j += 1;
+        while (j + 1 < n and self.word(j + 1)) j += 1;
+        return if (j < n) j else i;
+    }
+
+    pub fn lineStart(self: PageText, i: usize) usize {
+        return self.lines[self.line_of[i]].start;
+    }
+
+    pub fn lineEnd(self: PageText, i: usize) usize {
+        const ln = self.lines[self.line_of[i]];
+        var j = ln.end - 1;
+        while (j > ln.start and self.newline(j)) j -= 1;
+        return j;
+    }
+
+    /// The char on the line `delta` lines away closest to char `i` horizontally.
+    pub fn lineMove(self: PageText, i: usize, delta: isize) usize {
+        const cur: isize = self.line_of[i];
+        const target = std.math.clamp(cur + delta, 0, @as(isize, @intCast(self.lines.len)) - 1);
+        if (target == cur) return i;
+        const r = self.chars[i].rect;
+        return self.closestInLine(@intCast(target), r.x + r.w / 2);
+    }
+
+    fn closestInLine(self: PageText, li: usize, x: f64) usize {
+        const ln = self.lines[li];
+        var best = ln.start;
+        var best_d = std.math.inf(f64);
+        for (ln.start..ln.end) |j| {
+            if (self.newline(j)) continue;
+            const r = self.chars[j].rect;
+            const d = if (x < r.x) r.x - x else if (x > r.x + r.w) x - r.x - r.w else 0;
+            if (d < best_d) {
+                best = j;
+                best_d = d;
+            }
+        }
+        return best;
+    }
+
+    /// The char nearest to the point (x, y), or null on an empty page.
+    pub fn nearest(self: PageText, x: f64, y: f64) ?usize {
+        if (self.lines.len == 0) return null;
+        var best: usize = 0;
+        var best_d = std.math.inf(f64);
+        for (self.lines, 0..) |ln, li| {
+            const r = ln.rect;
+            const dy = if (y < r.y) r.y - y else if (y > r.y + r.h) y - r.y - r.h else 0;
+            const dx = if (x < r.x) r.x - x else if (x > r.x + r.w) x - r.x - r.w else 0;
+            // Vertical distance dominates so the pointer's own line wins.
+            const d = dy * 1000 + dx;
+            if (d < best_d) {
+                best = li;
+                best_d = d;
+            }
+        }
+        return self.closestInLine(best, x);
+    }
+
+    /// First char of the first line whose bottom edge is below `y`.
+    pub fn firstBelow(self: PageText, y: f64) usize {
+        for (self.lines) |ln| if (ln.rect.y + ln.rect.h > y) return ln.start;
+        return 0;
+    }
+
+    /// Appends one box per line covered by chars a..b (inclusive, either order),
+    /// trimmed of leading and trailing white space.
+    pub fn selectionRects(self: PageText, gpa: std.mem.Allocator, a: usize, b: usize, out: *std.ArrayList(Rect)) !void {
+        if (self.chars.len == 0) return;
+        const lo = @min(a, b);
+        const hi = @min(@max(a, b), self.chars.len - 1);
+        var li: usize = self.line_of[lo];
+        while (li <= self.line_of[hi]) : (li += 1) {
+            const ln = self.lines[li];
+            var box: ?Rect = null;
+            for (@max(lo, ln.start)..@min(hi + 1, ln.end)) |j| {
+                if (self.word(j)) box = unite(box, self.chars[j].rect);
+            }
+            if (box) |r| try out.append(gpa, r);
+        }
+    }
+
+    /// Number of non-space chars in a..b (inclusive).
+    pub fn countWordChars(self: PageText, a: usize, b: usize) usize {
+        var n: usize = 0;
+        for (@min(a, b)..@max(a, b) + 1) |j| {
+            if (j < self.chars.len and self.word(j)) n += 1;
+        }
+        return n;
+    }
+};
+
+const t = std.testing;
+
+/// Lays out `s` on a grid: 10 pt per column, 20 pt per row, glyphs 12 pt tall.
+/// A newline gets the box of the glyph before it, as Poppler does.
+fn grid(s: []const u8) !PageText {
+    const chars = try t.allocator.alloc(Char, s.len);
+    var col: f64 = 0;
+    var row: f64 = 0;
+    for (s, 0..) |ch, i| {
+        if (ch == '\n') {
+            chars[i] = .{ .cp = '\n', .rect = if (i > 0) chars[i - 1].rect else .{ .x = 0, .y = 0, .w = 0, .h = 12 } };
+            col = 0;
+            row += 1;
+        } else {
+            chars[i] = .{ .cp = ch, .rect = .{ .x = col * 10, .y = row * 20, .w = 10, .h = 12 } };
+            col += 1;
+        }
+    }
+    return PageText.init(t.allocator, chars);
+}
+
+test "lines split at newlines" {
+    var p = try grid("ab cd\nef");
+    defer p.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 2), p.lines.len);
+    try t.expectEqual(@as(usize, 6), p.lines[1].start);
+    try t.expectEqual(@as(f64, 50), p.lines[0].rect.w);
+}
+
+test "word motions" {
+    var p = try grid("ab cd\nef");
+    defer p.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 3), p.wordForward(0));
+    try t.expectEqual(@as(usize, 6), p.wordForward(3));
+    try t.expectEqual(@as(usize, 6), p.wordForward(6));
+    try t.expectEqual(@as(usize, 3), p.wordBackward(6));
+    try t.expectEqual(@as(usize, 0), p.wordBackward(3));
+    try t.expectEqual(@as(usize, 1), p.wordEnd(0));
+    try t.expectEqual(@as(usize, 4), p.wordEnd(1));
+    try t.expectEqual(@as(usize, 6), p.right(4));
+    try t.expectEqual(@as(usize, 4), p.left(6));
+}
+
+test "line motions" {
+    var p = try grid("ab cd\nef");
+    defer p.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 7), p.lineMove(3, 1));
+    try t.expectEqual(@as(usize, 1), p.lineMove(7, -1));
+    try t.expectEqual(@as(usize, 7), p.lineMove(7, 1));
+    try t.expectEqual(@as(usize, 0), p.lineStart(4));
+    try t.expectEqual(@as(usize, 4), p.lineEnd(1));
+    try t.expectEqual(@as(usize, 6), p.firstBelow(13));
+}
+
+test "nearest char to a point" {
+    var p = try grid("ab cd\nef");
+    defer p.deinit(t.allocator);
+    try t.expectEqual(@as(?usize, 7), p.nearest(12, 25));
+    try t.expectEqual(@as(?usize, 4), p.nearest(300, -40));
+    try t.expectEqual(@as(?usize, 6), p.nearest(-5, 200));
+}
+
+test "selection boxes per line" {
+    var p = try grid("ab cd\nef");
+    defer p.deinit(t.allocator);
+    var out: std.ArrayList(Rect) = .empty;
+    defer out.deinit(t.allocator);
+    try p.selectionRects(t.allocator, 6, 1, &out);
+    try t.expectEqual(@as(usize, 2), out.items.len);
+    try t.expectEqual(Rect{ .x = 10, .y = 0, .w = 40, .h = 12 }, out.items[0]);
+    try t.expectEqual(Rect{ .x = 0, .y = 20, .w = 10, .h = 12 }, out.items[1]);
+    try t.expectEqual(@as(usize, 4), p.countWordChars(1, 6));
+}

@@ -1,0 +1,553 @@
+//! Thin Poppler wrapper: open, render, search, links, outline, text, annotations.
+
+const std = @import("std");
+const c = @import("c");
+const layout = @import("layout.zig");
+const recolor = @import("recolor.zig");
+const text_mod = @import("text.zig");
+
+pub const Target = union(enum) {
+    /// `top` is in points from the top edge of the page.
+    page: struct { index: usize, top: ?f64 = null },
+    uri: [:0]u8,
+
+    pub fn deinit(self: Target, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .uri => |u| gpa.free(u),
+            .page => {},
+        }
+    }
+};
+
+/// Rect in points, origin at the top-left of the page.
+pub const Match = struct { page: usize, rect: layout.Rect };
+
+pub const Link = struct { page: usize, rect: layout.Rect, target: Target };
+
+pub const OutlineEntry = struct { title: [:0]u8, depth: u16, target: ?Target };
+
+pub const AnnotKind = enum {
+    note,
+    free_text,
+    highlight,
+    underline,
+    squiggly,
+    strikeout,
+    shape,
+    ink,
+    stamp,
+    other,
+
+    pub fn label(k: AnnotKind) []const u8 {
+        return switch (k) {
+            .note => "Note",
+            .free_text => "Text",
+            .highlight => "Highlight",
+            .underline => "Underline",
+            .squiggly => "Squiggly",
+            .strikeout => "Strikeout",
+            .shape => "Shape",
+            .ink => "Ink",
+            .stamp => "Stamp",
+            .other => "Annotation",
+        };
+    }
+
+    pub fn isMarkup(k: AnnotKind) bool {
+        return switch (k) {
+            .highlight, .underline, .squiggly, .strikeout => true,
+            else => false,
+        };
+    }
+};
+
+/// Markup kinds the viewer can create.
+pub const MarkupKind = enum { highlight, underline, strikeout };
+
+/// A user-visible annotation on a page. `rect` is in top-left page points.
+pub const Annot = struct {
+    page: usize,
+    rect: layout.Rect,
+    kind: AnnotKind,
+    obj: *c.PopplerAnnot,
+    /// The annotation's comment ("Contents"); may be empty.
+    contents: [:0]u8,
+    /// Page text under a markup annotation; empty for other kinds.
+    text: [:0]u8,
+    color: ?[3]u8,
+
+    pub fn deinit(self: Annot, gpa: std.mem.Allocator) void {
+        gpa.free(self.contents);
+        gpa.free(self.text);
+        c.g_object_unref(self.obj);
+    }
+};
+
+fn annotKind(t: c_uint) ?AnnotKind {
+    return switch (t) {
+        c.POPPLER_ANNOT_TEXT => .note,
+        c.POPPLER_ANNOT_FREE_TEXT => .free_text,
+        c.POPPLER_ANNOT_HIGHLIGHT => .highlight,
+        c.POPPLER_ANNOT_UNDERLINE => .underline,
+        c.POPPLER_ANNOT_SQUIGGLY => .squiggly,
+        c.POPPLER_ANNOT_STRIKE_OUT => .strikeout,
+        c.POPPLER_ANNOT_LINE, c.POPPLER_ANNOT_SQUARE, c.POPPLER_ANNOT_CIRCLE, c.POPPLER_ANNOT_POLYGON, c.POPPLER_ANNOT_POLY_LINE => .shape,
+        c.POPPLER_ANNOT_INK => .ink,
+        c.POPPLER_ANNOT_STAMP => .stamp,
+        c.POPPLER_ANNOT_CARET, c.POPPLER_ANNOT_FILE_ATTACHMENT, c.POPPLER_ANNOT_SOUND => .other,
+        else => null,
+    };
+}
+
+fn dupeTrimmed(gpa: std.mem.Allocator, s: [*c]u8) ![:0]u8 {
+    const src: []const u8 = if (s != null) std.mem.trim(u8, std.mem.span(s), " \t\r\n") else "";
+    return gpa.dupeSentinel(u8, src, 0);
+}
+
+/// Default colors of created annotations (sRGB).
+pub const highlight_color = [3]u8{ 0xff, 0xd8, 0x4d };
+pub const underline_color = [3]u8{ 0x3d, 0x8b, 0xfd };
+pub const strikeout_color = [3]u8{ 0xe5, 0x48, 0x4d };
+pub const note_color = [3]u8{ 0xff, 0xd8, 0x4d };
+
+/// Mirror of `struct _PopplerDest`; translate-c makes it opaque because of
+/// its trailing bitfields (`change_left:1, change_top:1, change_zoom:1`).
+const Dest = extern struct {
+    type: c_uint,
+    page_num: c_int,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+    zoom: f64,
+    named_dest: [*c]u8,
+    flags: c_uint,
+};
+
+pub const Document = struct {
+    gpa: std.mem.Allocator,
+    doc: *c.PopplerDocument,
+    pages: []*c.PopplerPage,
+    sizes: []layout.Size,
+    path: [:0]u8,
+    title: [:0]u8,
+    outline: []OutlineEntry,
+
+    pub fn open(gpa: std.mem.Allocator, path: [*:0]const u8, err_buf: []u8) !Document {
+        const file = c.g_file_new_for_commandline_arg(path);
+        defer c.g_object_unref(file);
+        var gerr: [*c]c.GError = null;
+        const doc = c.poppler_document_new_from_gfile(file, null, null, &gerr) orelse {
+            const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
+            _ = std.fmt.bufPrint(err_buf, "{s}\x00", .{msg}) catch {};
+            if (gerr) |e| c.g_error_free(e);
+            return error.OpenFailed;
+        };
+        errdefer c.g_object_unref(doc);
+
+        const n: usize = @intCast(@max(0, c.poppler_document_get_n_pages(doc)));
+        if (n == 0) {
+            _ = std.fmt.bufPrint(err_buf, "document has no pages\x00", .{}) catch {};
+            return error.OpenFailed;
+        }
+        const pages = try gpa.alloc(*c.PopplerPage, n);
+        errdefer gpa.free(pages);
+        const sizes = try gpa.alloc(layout.Size, n);
+        errdefer gpa.free(sizes);
+        var got: usize = 0;
+        errdefer for (pages[0..got]) |p| c.g_object_unref(p);
+        for (0..n) |i| {
+            const p = c.poppler_document_get_page(doc, @intCast(i)) orelse return error.OpenFailed;
+            pages[i] = p;
+            got += 1;
+            c.poppler_page_get_size(p, &sizes[i].w, &sizes[i].h);
+        }
+
+        const gpath = c.g_file_get_path(file);
+        defer c.g_free(gpath);
+        const path_z = try gpa.dupeSentinel(u8, if (gpath != null) std.mem.span(gpath) else std.mem.span(path), 0);
+        errdefer gpa.free(path_z);
+
+        const meta_title = c.poppler_document_get_title(doc);
+        defer c.g_free(meta_title);
+        const title_src: []const u8 = if (meta_title != null and std.mem.trim(u8, std.mem.span(meta_title), " ").len > 0)
+            std.mem.span(meta_title)
+        else
+            std.fs.path.basename(path_z);
+        const title = try gpa.dupeSentinel(u8, title_src, 0);
+        errdefer gpa.free(title);
+
+        var self: Document = .{
+            .gpa = gpa,
+            .doc = doc,
+            .pages = pages,
+            .sizes = sizes,
+            .path = path_z,
+            .title = title,
+            .outline = &.{},
+        };
+        self.outline = self.loadOutline() catch &.{};
+        return self;
+    }
+
+    pub fn deinit(self: *Document) void {
+        for (self.outline) |e| {
+            self.gpa.free(e.title);
+            if (e.target) |t| t.deinit(self.gpa);
+        }
+        self.gpa.free(self.outline);
+        for (self.pages) |p| c.g_object_unref(p);
+        c.g_object_unref(self.doc);
+        self.gpa.free(self.pages);
+        self.gpa.free(self.sizes);
+        self.gpa.free(self.path);
+        self.gpa.free(self.title);
+    }
+
+    /// Renders page `i` at `scale` device pixels per point. Caller owns the surface.
+    pub fn render(self: *Document, i: usize, scale: f64, dark: bool) ?*c.cairo_surface_t {
+        const s = self.sizes[i];
+        const w: c_int = @intFromFloat(@max(1, @ceil(s.w * scale)));
+        const h: c_int = @intFromFloat(@max(1, @ceil(s.h * scale)));
+        const surf = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, w, h) orelse return null;
+        if (c.cairo_surface_status(surf) != c.CAIRO_STATUS_SUCCESS) {
+            c.cairo_surface_destroy(surf);
+            return null;
+        }
+        const cr = c.cairo_create(surf);
+        c.cairo_set_source_rgb(cr, 1, 1, 1);
+        c.cairo_paint(cr);
+        c.cairo_scale(cr, scale, scale);
+        c.poppler_page_render(self.pages[i], cr);
+        c.cairo_destroy(cr);
+        c.cairo_surface_flush(surf);
+        if (dark) {
+            const stride: usize = @intCast(c.cairo_image_surface_get_stride(surf));
+            const data = c.cairo_image_surface_get_data(surf);
+            const uw: usize = @intCast(w);
+            const uh: usize = @intCast(h);
+            recolor.apply(data[0 .. stride * uh], stride, uw, uh, @import("theme.zig").recolor_dark, @import("theme.zig").recolor_light);
+            c.cairo_surface_mark_dirty(surf);
+        }
+        return surf;
+    }
+
+    /// Converts a Poppler rectangle (origin bottom-left) to a top-left rect in points.
+    fn flip(self: *Document, i: usize, r: c.PopplerRectangle) layout.Rect {
+        const h = self.sizes[i].h;
+        const y1 = @min(r.y1, r.y2);
+        const y2 = @max(r.y1, r.y2);
+        return .{ .x = @min(r.x1, r.x2), .y = h - y2, .w = @abs(r.x2 - r.x1), .h = y2 - y1 };
+    }
+
+    pub fn search(self: *Document, i: usize, query: [*:0]const u8, case_sensitive: bool, out: *std.ArrayList(Match)) !void {
+        var flags: c.PopplerFindFlags = c.POPPLER_FIND_DEFAULT;
+        if (case_sensitive) flags |= c.POPPLER_FIND_CASE_SENSITIVE;
+        const list = c.poppler_page_find_text_with_options(self.pages[i], query, flags);
+        defer c.g_list_free_full(list, @ptrCast(&c.poppler_rectangle_free));
+        var it = list;
+        while (it != null) : (it = it.*.next) {
+            const r: *c.PopplerRectangle = @ptrCast(@alignCast(it.*.data));
+            try out.append(self.gpa, .{ .page = i, .rect = self.flip(i, r.*) });
+        }
+    }
+
+    /// Appends the resolvable links on page `i`.
+    pub fn links(self: *Document, i: usize, out: *std.ArrayList(Link)) !void {
+        const list = c.poppler_page_get_link_mapping(self.pages[i]);
+        defer c.poppler_page_free_link_mapping(list);
+        var it = list;
+        while (it != null) : (it = it.*.next) {
+            const m: *c.PopplerLinkMapping = @ptrCast(@alignCast(it.*.data));
+            const target = (try self.resolve(m.action)) orelse continue;
+            errdefer target.deinit(self.gpa);
+            try out.append(self.gpa, .{ .page = i, .rect = self.flip(i, m.area), .target = target });
+        }
+    }
+
+    /// Link target under point (x, y) in top-left page points.
+    pub fn linkAt(self: *Document, i: usize, x: f64, y: f64) ?Target {
+        var list: std.ArrayList(Link) = .empty;
+        defer list.deinit(self.gpa);
+        self.links(i, &list) catch return null;
+        var found: ?Target = null;
+        for (list.items) |l| {
+            const r = l.rect;
+            if (found == null and x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h) {
+                found = l.target;
+            } else l.target.deinit(self.gpa);
+        }
+        return found;
+    }
+
+    pub fn resolve(self: *Document, action: [*c]c.PopplerAction) !?Target {
+        if (action == null) return null;
+        const a = action.*;
+        switch (a.type) {
+            c.POPPLER_ACTION_GOTO_DEST => return self.resolveDest(a.goto_dest.dest),
+            c.POPPLER_ACTION_URI => {
+                if (a.uri.uri == null) return null;
+                return .{ .uri = try self.gpa.dupeSentinel(u8, std.mem.span(a.uri.uri), 0) };
+            },
+            else => return null,
+        }
+    }
+
+    fn resolveDest(self: *Document, dest_opt: ?*c.PopplerDest) ?Target {
+        const raw = dest_opt orelse return null;
+        var d: *Dest = @ptrCast(@alignCast(raw));
+        var owned: ?*c.PopplerDest = null;
+        defer if (owned) |o| c.poppler_dest_free(o);
+        if (d.type == c.POPPLER_DEST_NAMED) {
+            owned = c.poppler_document_find_dest(self.doc, d.named_dest) orelse return null;
+            d = @ptrCast(@alignCast(owned.?));
+        }
+        if (d.page_num < 1 or d.page_num > self.pages.len) return null;
+        const idx: usize = @intCast(d.page_num - 1);
+        const change_top = (d.flags & 0b10) != 0;
+        const has_top = change_top and (d.type == c.POPPLER_DEST_XYZ or d.type == c.POPPLER_DEST_FITH or d.type == c.POPPLER_DEST_FITBH);
+        return .{ .page = .{ .index = idx, .top = if (has_top) @max(0, self.sizes[idx].h - d.top) else null } };
+    }
+
+    fn loadOutline(self: *Document) ![]OutlineEntry {
+        var list: std.ArrayList(OutlineEntry) = .empty;
+        errdefer {
+            for (list.items) |e| {
+                self.gpa.free(e.title);
+                if (e.target) |t| t.deinit(self.gpa);
+            }
+            list.deinit(self.gpa);
+        }
+        const iter = c.poppler_index_iter_new(self.doc) orelse return &.{};
+        defer c.poppler_index_iter_free(iter);
+        try self.walkOutline(iter, 0, &list);
+        return list.toOwnedSlice(self.gpa);
+    }
+
+    fn walkOutline(self: *Document, iter: *c.PopplerIndexIter, depth: u16, list: *std.ArrayList(OutlineEntry)) !void {
+        while (true) {
+            const action = c.poppler_index_iter_get_action(iter);
+            defer c.poppler_action_free(action);
+            if (action != null and action.*.any.title != null) {
+                const title = try self.gpa.dupeSentinel(u8, std.mem.span(action.*.any.title), 0);
+                errdefer self.gpa.free(title);
+                const target = try self.resolve(action);
+                try list.append(self.gpa, .{ .title = title, .depth = depth, .target = target });
+            }
+            if (c.poppler_index_iter_get_child(iter)) |child| {
+                defer c.poppler_index_iter_free(child);
+                if (depth < 16) try self.walkOutline(child, depth + 1, list);
+            }
+            if (c.poppler_index_iter_next(iter) == 0) break;
+        }
+    }
+
+    /// Appends the user-visible annotations of page `i` in reading order.
+    pub fn annots(self: *Document, i: usize, out: *std.ArrayList(Annot)) !void {
+        const list = c.poppler_page_get_annot_mapping(self.pages[i]);
+        defer c.poppler_page_free_annot_mapping(list);
+        const start = out.items.len;
+        var it = list;
+        while (it != null) : (it = it.*.next) {
+            const m: *c.PopplerAnnotMapping = @ptrCast(@alignCast(it.*.data));
+            const obj: *c.PopplerAnnot = m.annot orelse continue;
+            const kind = annotKind(c.poppler_annot_get_annot_type(obj)) orelse continue;
+            const raw = c.poppler_annot_get_contents(obj);
+            defer c.g_free(raw);
+            const contents = try dupeTrimmed(self.gpa, raw);
+            errdefer self.gpa.free(contents);
+            const text = if (kind.isMarkup()) try self.markupText(i, obj) else try self.gpa.dupeSentinel(u8, "", 0);
+            errdefer self.gpa.free(text);
+            var color: ?[3]u8 = null;
+            if (c.poppler_annot_get_color(obj)) |pc| {
+                defer c.g_free(pc);
+                color = .{ @intCast(pc.*.red >> 8), @intCast(pc.*.green >> 8), @intCast(pc.*.blue >> 8) };
+            }
+            try out.append(self.gpa, .{
+                .page = i,
+                .rect = self.flip(i, m.area),
+                .kind = kind,
+                .obj = @ptrCast(c.g_object_ref(obj)),
+                .contents = contents,
+                .text = text,
+                .color = color,
+            });
+        }
+        const S = struct {
+            fn lessThan(_: void, a: Annot, b: Annot) bool {
+                if (@abs(a.rect.y - b.rect.y) > 2) return a.rect.y < b.rect.y;
+                return a.rect.x < b.rect.x;
+            }
+        };
+        std.mem.sort(Annot, out.items[start..], {}, S.lessThan);
+    }
+
+    /// Text covered by the quadrilaterals of a text-markup annotation.
+    fn markupText(self: *Document, i: usize, obj: *c.PopplerAnnot) ![:0]u8 {
+        const h = self.sizes[i].h;
+        const quads = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(obj));
+        defer if (quads != null) {
+            _ = c.g_array_free(quads, 1);
+        };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        if (quads != null) {
+            const q: [*]c.PopplerQuadrilateral = @ptrCast(@alignCast(quads.*.data));
+            for (q[0..quads.*.len]) |quad| {
+                const xs = [_]f64{ quad.p1.x, quad.p2.x, quad.p3.x, quad.p4.x };
+                const ys = [_]f64{ quad.p1.y, quad.p2.y, quad.p3.y, quad.p4.y };
+                var area: c.PopplerRectangle = .{
+                    .x1 = @min(@min(xs[0], xs[1]), @min(xs[2], xs[3])),
+                    .x2 = @max(@max(xs[0], xs[1]), @max(xs[2], xs[3])),
+                    .y1 = h - @max(@max(ys[0], ys[1]), @max(ys[2], ys[3])),
+                    .y2 = h - @min(@min(ys[0], ys[1]), @min(ys[2], ys[3])),
+                };
+                // Shrink vertically so neighbouring lines are not picked up.
+                const inset = (area.y2 - area.y1) * 0.25;
+                area.y1 += inset;
+                area.y2 -= inset;
+                const t = c.poppler_page_get_text_for_area(self.pages[i], &area);
+                defer c.g_free(t);
+                if (t == null) continue;
+                const s = std.mem.trim(u8, std.mem.span(t), " \t\r\n");
+                if (s.len == 0) continue;
+                if (buf.items.len > 0) try buf.append(self.gpa, ' ');
+                try buf.appendSlice(self.gpa, s);
+            }
+        }
+        for (buf.items) |*ch| if (ch.* == '\n' or ch.* == '\r') {
+            ch.* = ' ';
+        };
+        return self.gpa.dupeSentinel(u8, buf.items, 0);
+    }
+
+    /// Glyph boxes of page `i` (top-left points).
+    pub fn pageText(self: *Document, i: usize) !text_mod.PageText {
+        const raw = c.poppler_page_get_text(self.pages[i]);
+        defer c.g_free(raw);
+        var rects: [*c]c.PopplerRectangle = null;
+        var n: c.guint = 0;
+        const ok = c.poppler_page_get_text_layout(self.pages[i], &rects, &n) != 0;
+        defer c.g_free(rects);
+        var chars: std.ArrayList(text_mod.Char) = .empty;
+        errdefer chars.deinit(self.gpa);
+        if (ok and raw != null) {
+            try chars.ensureTotalCapacity(self.gpa, n);
+            const view = std.unicode.Utf8View.init(std.mem.span(raw)) catch return text_mod.PageText.init(self.gpa, try chars.toOwnedSlice(self.gpa));
+            var it = view.iterator();
+            var k: usize = 0;
+            while (it.nextCodepoint()) |cp| : (k += 1) {
+                if (k >= n) break;
+                const r = rects[k];
+                chars.appendAssumeCapacity(.{
+                    .cp = cp,
+                    .rect = .{ .x = @min(r.x1, r.x2), .y = @min(r.y1, r.y2), .w = @abs(r.x2 - r.x1), .h = @abs(r.y2 - r.y1) },
+                });
+            }
+        }
+        return text_mod.PageText.init(self.gpa, try chars.toOwnedSlice(self.gpa));
+    }
+
+    fn setCommon(obj: *c.PopplerAnnot, color: [3]u8, contents: []const u8) void {
+        var pc: c.PopplerColor = .{
+            .red = @as(u16, color[0]) * 257,
+            .green = @as(u16, color[1]) * 257,
+            .blue = @as(u16, color[2]) * 257,
+        };
+        c.poppler_annot_set_color(obj, &pc);
+        if (contents.len > 0) setContentsRaw(obj, contents);
+        const name = c.g_get_real_name();
+        const user = if (name != null and std.mem.span(name).len > 0 and !std.mem.eql(u8, std.mem.span(name), "Unknown")) name else c.g_get_user_name();
+        if (user != null) c.poppler_annot_markup_set_label(@ptrCast(obj), user);
+    }
+
+    fn setContentsRaw(obj: *c.PopplerAnnot, contents: []const u8) void {
+        var buf: [4096]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{contents[0..@min(contents.len, buf.len - 1)]}, 0) catch return;
+        c.poppler_annot_set_contents(obj, z.ptr);
+    }
+
+    /// Adds a text-markup annotation over `rects` (top-left points, one per line).
+    pub fn addMarkup(self: *Document, i: usize, kind: MarkupKind, rects: []const layout.Rect, contents: []const u8) !void {
+        if (rects.len == 0) return error.EmptySelection;
+        const h = self.sizes[i].h;
+        const quads = c.g_array_sized_new(0, 0, @sizeOf(c.PopplerQuadrilateral), @intCast(rects.len));
+        defer _ = c.g_array_free(quads, 1);
+        var bx1: f64 = std.math.inf(f64);
+        var by1: f64 = std.math.inf(f64);
+        var bx2: f64 = -std.math.inf(f64);
+        var by2: f64 = -std.math.inf(f64);
+        for (rects) |r| {
+            const top = h - r.y;
+            const bottom = h - (r.y + r.h);
+            const q: c.PopplerQuadrilateral = .{
+                .p1 = .{ .x = r.x, .y = top },
+                .p2 = .{ .x = r.x + r.w, .y = top },
+                .p3 = .{ .x = r.x, .y = bottom },
+                .p4 = .{ .x = r.x + r.w, .y = bottom },
+            };
+            _ = c.g_array_append_vals(quads, &q, 1);
+            bx1 = @min(bx1, r.x);
+            bx2 = @max(bx2, r.x + r.w);
+            by1 = @min(by1, bottom);
+            by2 = @max(by2, top);
+        }
+        var area: c.PopplerRectangle = .{ .x1 = bx1, .y1 = by1, .x2 = bx2, .y2 = by2 };
+        const obj: *c.PopplerAnnot = switch (kind) {
+            .highlight => c.poppler_annot_text_markup_new_highlight(self.doc, &area, quads),
+            .underline => c.poppler_annot_text_markup_new_underline(self.doc, &area, quads),
+            .strikeout => c.poppler_annot_text_markup_new_strikeout(self.doc, &area, quads),
+        } orelse return error.AnnotFailed;
+        defer c.g_object_unref(obj);
+        setCommon(obj, switch (kind) {
+            .highlight => highlight_color,
+            .underline => underline_color,
+            .strikeout => strikeout_color,
+        }, contents);
+        c.poppler_page_add_annot(self.pages[i], obj);
+    }
+
+    /// Adds a sticky note whose icon's top-left corner is at (x, y) in top-left points.
+    pub fn addNote(self: *Document, i: usize, x: f64, y: f64, contents: []const u8) !void {
+        const s = self.sizes[i];
+        const size = 20.0;
+        const nx = std.math.clamp(x, 0, @max(0, s.w - size));
+        const ny = std.math.clamp(y, 0, @max(0, s.h - size));
+        var area: c.PopplerRectangle = .{ .x1 = nx, .y1 = s.h - ny - size, .x2 = nx + size, .y2 = s.h - ny };
+        const obj: *c.PopplerAnnot = c.poppler_annot_text_new(self.doc, &area) orelse return error.AnnotFailed;
+        defer c.g_object_unref(obj);
+        c.poppler_annot_text_set_icon(@ptrCast(obj), "Note");
+        setCommon(obj, note_color, contents);
+        c.poppler_page_add_annot(self.pages[i], obj);
+    }
+
+    pub fn removeAnnot(self: *Document, a: Annot) void {
+        c.poppler_page_remove_annot(self.pages[a.page], a.obj);
+    }
+
+    pub fn setContents(_: *Document, a: Annot, contents: []const u8) void {
+        if (contents.len == 0) c.poppler_annot_set_contents(a.obj, "") else setContentsRaw(a.obj, contents);
+    }
+
+    /// Writes the document with its annotations to `path` (atomically via a temp file).
+    pub fn save(self: *Document, path: [*:0]const u8, err_buf: []u8) !void {
+        var tmp_buf: [4096]u8 = undefined;
+        const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.zpdf-tmp", .{std.mem.span(path)}, 0) catch return error.NameTooLong;
+        const tmp_file = c.g_file_new_for_path(tmp.ptr);
+        defer c.g_object_unref(tmp_file);
+        const dest = c.g_file_new_for_path(path);
+        defer c.g_object_unref(dest);
+        const uri = c.g_file_get_uri(tmp_file);
+        defer c.g_free(uri);
+        var gerr: [*c]c.GError = null;
+        if (c.poppler_document_save(self.doc, uri, &gerr) == 0 or
+            c.g_file_move(tmp_file, dest, c.G_FILE_COPY_OVERWRITE, null, null, null, &gerr) == 0)
+        {
+            const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
+            _ = std.fmt.bufPrint(err_buf, "{s}\x00", .{msg}) catch {};
+            if (gerr) |e| c.g_error_free(e);
+            _ = c.g_file_delete(tmp_file, null, null);
+            return error.SaveFailed;
+        }
+    }
+};

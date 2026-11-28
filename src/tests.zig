@@ -1,0 +1,7 @@
+test {
+    _ = @import("layout.zig");
+    _ = @import("input.zig");
+    _ = @import("recolor.zig");
+    _ = @import("hints.zig");
+    _ = @import("text.zig");
+}
