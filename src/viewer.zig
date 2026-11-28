@@ -36,19 +36,18 @@ const NoteTarget = union(enum) {
     edit: AnnotRef,
 };
 
-const Loaded = struct {
+/// A document and its annotation state, shared by every pane that shows it.
+const Buffer = struct {
     doc: Document,
-    lay: L.Layout,
-    cache: []?Cached,
     /// Loaded on demand per page.
     texts: []?pagetext.PageText,
     annots: []?std.ArrayList(docmod.Annot),
     /// Annotations changed since the last save.
     dirty: bool = false,
+    /// Panes showing this buffer.
+    refs: usize = 0,
 
-    fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
-        for (self.cache) |e| if (e) |x| c.cairo_surface_destroy(x.surface);
-        gpa.free(self.cache);
+    fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         for (self.texts) |*t| if (t.*) |*x| x.deinit(gpa);
         gpa.free(self.texts);
         for (self.annots) |*a| if (a.*) |*list| {
@@ -56,29 +55,90 @@ const Loaded = struct {
             list.deinit(gpa);
         };
         gpa.free(self.annots);
-        self.lay.deinit(gpa);
         self.doc.deinit();
+        gpa.destroy(self);
     }
 };
 
-pub const Viewer = struct {
-    gpa: std.mem.Allocator,
-    window: [*c]c.GtkWidget,
-    area: [*c]c.GtkWidget,
-    title_label: [*c]c.GtkWidget,
-    loaded: ?Loaded = null,
-    running: bool = true,
+/// A pane's view of a buffer: its own layout and page surfaces.
+const Loaded = struct {
+    buf: *Buffer,
+    lay: L.Layout,
+    cache: []?Cached,
 
+    fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
+        for (self.cache) |e| if (e) |x| c.cairo_surface_destroy(x.surface);
+        gpa.free(self.cache);
+        self.lay.deinit(gpa);
+        self.buf.refs -= 1;
+        if (self.buf.refs == 0) self.buf.destroy(gpa);
+    }
+};
+
+/// One view into a document. Tabs hold trees of panes.
+const Pane = struct {
+    loaded: ?Loaded = null,
     zoom_mode: ZoomMode = .fit_width,
     zoom_pct: f64 = 100,
     sx: f64 = 0,
     sy: f64 = 0,
     tx: f64 = 0,
     ty: f64 = 0,
+    /// Size the layout was computed for.
     vw: f64 = 0,
     vh: f64 = 0,
     layout_dirty: bool = true,
     pending_anchor: ?L.Anchor = null,
+    matches: std.ArrayList(docmod.Match) = .empty,
+    match_idx: ?usize = null,
+    jumps: [64]L.Anchor = undefined,
+    jumps_len: usize = 0,
+    hover: ?AnnotRef = null,
+    /// Canvas rectangle from the last tab layout.
+    x: f64 = 0,
+    y: f64 = 0,
+    w: f64 = 0,
+    h: f64 = 0,
+    node: *Node = undefined,
+    tab: *Tab = undefined,
+    /// Scratch flag for `wouldLose`.
+    closing: bool = false,
+
+    fn settle(p: *Pane) void {
+        p.sx = p.tx;
+        p.sy = p.ty;
+    }
+};
+
+const Split = struct { cols: bool, ratio: f64 = 0.5, a: *Node, b: *Node };
+
+const Node = struct {
+    parent: ?*Node = null,
+    kind: union(enum) { leaf: *Pane, split: Split },
+};
+
+const Tab = struct { root: *Node, focus: *Pane };
+
+const tab_h: f64 = 34;
+
+pub const Viewer = struct {
+    gpa: std.mem.Allocator,
+    window: [*c]c.GtkWidget,
+    area: [*c]c.GtkWidget,
+    title_label: [*c]c.GtkWidget,
+    running: bool = true,
+
+    /// The pane commands act on: the focused pane, except while drawing,
+    /// rendering or handling the pointer over another pane.
+    p: *Pane = undefined,
+    panes: std.ArrayList(*Pane) = .empty,
+    tabs: std.ArrayList(*Tab) = .empty,
+    tab_idx: usize = 0,
+    ptr_x: f64 = -1,
+    ptr_y: f64 = -1,
+    /// The press focused another pane, so its click does nothing else.
+    focus_click: bool = false,
+    drag_pane: ?*Pane = null,
     device_scale: f64 = 1,
     tick_id: c_uint = 0,
     last_frame: i64 = 0,
@@ -93,8 +153,6 @@ pub const Viewer = struct {
 
     query: [256]u8 = undefined,
     query_len: usize = 0,
-    matches: std.ArrayList(docmod.Match) = .empty,
-    match_idx: ?usize = null,
 
     outline_sel: usize = 0,
     outline_top: usize = 0,
@@ -117,7 +175,6 @@ pub const Viewer = struct {
     annot_sel: usize = 0,
     annot_top: usize = 0,
     annot_origin: f64 = 0,
-    hover: ?AnnotRef = null,
     text_cursor: bool = false,
     quit_armed: i64 = 0,
 
@@ -127,9 +184,6 @@ pub const Viewer = struct {
     toast_buf: [256]u8 = undefined,
     toast_len: usize = 0,
     toast_timer: c_uint = 0,
-
-    jumps: [64]L.Anchor = undefined,
-    jumps_len: usize = 0,
 
     f_ui: ?*c.PangoFontDescription,
     f_bold: ?*c.PangoFontDescription,
@@ -213,13 +267,19 @@ pub const Viewer = struct {
         connect(win, "close-request", &onCloseRequest, v);
 
         connect(win, "destroy", &onDestroy, v);
+        if (!v.newTab(null)) return error.OutOfMemory;
         return v;
     }
 
     pub fn destroy(v: *Viewer) void {
-        v.closeDoc();
+        if (v.idle_id != 0) _ = c.g_source_remove(v.idle_id);
+        for (v.tabs.items) |t| {
+            v.freeTree(t.root, null);
+            v.gpa.destroy(t);
+        }
+        v.tabs.deinit(v.gpa);
+        v.panes.deinit(v.gpa);
         if (v.toast_timer != 0) _ = c.g_source_remove(v.toast_timer);
-        v.matches.deinit(v.gpa);
         v.links.deinit(v.gpa);
         v.annot_list.deinit(v.gpa);
         for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono }) |f| c.pango_font_description_free(f);
@@ -232,74 +292,497 @@ pub const Viewer = struct {
 
     // ── documents ────────────────────────────────────────────────────────
 
+    /// Opens `path` in the focused pane.
     pub fn openPath(v: *Viewer, path: [*:0]const u8) bool {
-        var err = std.mem.zeroes([512]u8);
-        var opened = Document.open(v.gpa, path, &err) catch {
-            v.toast("Cannot open: {s}", .{std.mem.sliceTo(&err, 0)});
-            return false;
-        };
-        const cache = v.gpa.alloc(?Cached, opened.pages.len) catch {
-            opened.deinit();
-            return false;
-        };
-        @memset(cache, null);
-        const texts = v.gpa.alloc(?pagetext.PageText, opened.pages.len) catch {
-            v.gpa.free(cache);
-            opened.deinit();
-            return false;
-        };
-        @memset(texts, null);
-        const annots = v.gpa.alloc(?std.ArrayList(docmod.Annot), opened.pages.len) catch {
-            v.gpa.free(texts);
-            v.gpa.free(cache);
-            opened.deinit();
-            return false;
-        };
-        @memset(annots, null);
-        const lay = L.Layout.init(v.gpa, opened.sizes) catch {
-            v.gpa.free(annots);
-            v.gpa.free(texts);
-            v.gpa.free(cache);
-            opened.deinit();
-            return false;
-        };
-        v.closeDoc();
-        v.loaded = .{ .doc = opened, .lay = lay, .cache = cache, .texts = texts, .annots = annots };
-        v.sx = 0;
-        v.sy = 0;
-        v.tx = 0;
-        v.ty = 0;
-        v.jumps_len = 0;
-        v.mode = .normal;
-        v.layout_dirty = true;
-        c.gtk_label_set_text(@ptrCast(v.title_label), opened.title.ptr);
-        c.gtk_window_set_title(@ptrCast(v.window), opened.title.ptr);
+        if (!v.openInto(v.p, path)) return false;
+        v.resetMode();
+        v.updateTitle();
         v.queueDraw();
         return true;
     }
 
-    fn closeDoc(v: *Viewer) void {
-        if (v.idle_id != 0) _ = c.g_source_remove(v.idle_id);
-        v.idle_id = 0;
-        v.clearLinks();
-        v.matches.clearRetainingCapacity();
-        v.match_idx = null;
-        v.annot_list.clearRetainingCapacity();
-        v.hover = null;
-        v.note = .none;
-        if (v.loaded) |*l| l.deinit(v.gpa);
-        v.loaded = null;
+    /// Shows `path` in `p`, sharing the buffer when another pane has it open.
+    fn openInto(v: *Viewer, p: *Pane, path: [*:0]const u8) bool {
+        const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path) orelse return false;
+        if (v.attach(p, b)) return true;
+        if (b.refs == 0) b.destroy(v.gpa);
+        v.toast("Out of memory", .{});
+        return false;
     }
 
+    fn findBuffer(v: *Viewer, path: []const u8) ?*Buffer {
+        for (v.panes.items) |q| if (q.loaded) |l| if (std.mem.eql(u8, l.buf.doc.path, path)) return l.buf;
+        return null;
+    }
+
+    fn loadBuffer(v: *Viewer, path: [*:0]const u8) ?*Buffer {
+        var err = std.mem.zeroes([512]u8);
+        var opened = Document.open(v.gpa, path, &err) catch {
+            v.toast("Cannot open: {s}", .{std.mem.sliceTo(&err, 0)});
+            return null;
+        };
+        const n = opened.pages.len;
+        const b = v.gpa.create(Buffer) catch {
+            opened.deinit();
+            return null;
+        };
+        const texts = v.gpa.alloc(?pagetext.PageText, n) catch {
+            v.gpa.destroy(b);
+            opened.deinit();
+            return null;
+        };
+        @memset(texts, null);
+        const annots = v.gpa.alloc(?std.ArrayList(docmod.Annot), n) catch {
+            v.gpa.free(texts);
+            v.gpa.destroy(b);
+            opened.deinit();
+            return null;
+        };
+        @memset(annots, null);
+        b.* = .{ .doc = opened, .texts = texts, .annots = annots };
+        return b;
+    }
+
+    /// Points `p` at `b` with a fresh view. False when out of memory.
+    fn attach(v: *Viewer, p: *Pane, b: *Buffer) bool {
+        const cache = v.gpa.alloc(?Cached, b.doc.pages.len) catch return false;
+        @memset(cache, null);
+        const lay = L.Layout.init(v.gpa, b.doc.sizes) catch {
+            v.gpa.free(cache);
+            return false;
+        };
+        b.refs += 1;
+        if (p.loaded) |*l| l.deinit(v.gpa);
+        p.loaded = .{ .buf = b, .lay = lay, .cache = cache };
+        p.sx = 0;
+        p.sy = 0;
+        p.tx = 0;
+        p.ty = 0;
+        p.jumps_len = 0;
+        p.matches.clearRetainingCapacity();
+        p.match_idx = null;
+        p.hover = null;
+        p.pending_anchor = null;
+        p.layout_dirty = true;
+        return true;
+    }
+
+    /// Back to normal mode, dropping mode state tied to the old pane or document.
+    fn resetMode(v: *Viewer) void {
+        v.mode = .normal;
+        v.clearLinks();
+        v.annot_list.clearRetainingCapacity();
+        v.note = .none;
+    }
+
+    fn updateTitle(v: *Viewer) void {
+        const title: [*:0]const u8 = if (v.doc()) |l| l.buf.doc.title.ptr else "zpdf";
+        c.gtk_label_set_text(@ptrCast(v.title_label), title);
+        c.gtk_window_set_title(@ptrCast(v.window), title);
+    }
+
+    /// Re-reads the focused document in every pane that shows it.
     fn reload(v: *Viewer) void {
         const l = v.doc() orelse return;
-        const anchor = l.lay.anchor(v.sy);
-        const path = v.gpa.dupeSentinel(u8, l.doc.path, 0) catch return;
+        const old = l.buf;
+        const path = v.gpa.dupeSentinel(u8, old.doc.path, 0) catch return;
         defer v.gpa.free(path);
-        if (v.openPath(path.ptr)) {
-            v.pending_anchor = anchor;
-            v.toast("Reloaded", .{});
+        const b = v.loadBuffer(path.ptr) orelse return;
+        for (v.panes.items) |q| {
+            const ql = if (q.loaded) |*x| x else continue;
+            if (ql.buf != old) continue;
+            const anchor = ql.lay.anchor(q.sy);
+            if (v.attach(q, b)) q.pending_anchor = anchor;
         }
+        if (b.refs == 0) b.destroy(v.gpa);
+        v.resetMode();
+        v.updateTitle();
+        v.toast("Reloaded", .{});
+    }
+
+    // ── tabs & panes ─────────────────────────────────────────────────────
+
+    fn tab(v: *Viewer) *Tab {
+        return v.tabs.items[v.tab_idx];
+    }
+
+    fn isFocus(v: *Viewer) bool {
+        return v.p == v.tab().focus;
+    }
+
+    /// A pane in its own leaf node; copies the zoom of `like`.
+    fn newPane(v: *Viewer, like: ?*Pane) ?*Pane {
+        const p = v.gpa.create(Pane) catch return null;
+        const node = v.gpa.create(Node) catch {
+            v.gpa.destroy(p);
+            return null;
+        };
+        v.panes.append(v.gpa, p) catch {
+            v.gpa.destroy(node);
+            v.gpa.destroy(p);
+            return null;
+        };
+        p.* = .{ .node = node };
+        node.* = .{ .kind = .{ .leaf = p } };
+        if (like) |o| {
+            p.zoom_mode = o.zoom_mode;
+            p.zoom_pct = o.zoom_pct;
+            p.tab = o.tab;
+        }
+        return p;
+    }
+
+    fn dropPane(v: *Viewer, p: *Pane) void {
+        if (std.mem.indexOfScalar(*Pane, v.panes.items, p)) |i| _ = v.panes.orderedRemove(i);
+        if (p.loaded) |*l| l.deinit(v.gpa);
+        p.matches.deinit(v.gpa);
+        v.gpa.destroy(p.node);
+        v.gpa.destroy(p);
+    }
+
+    /// Frees every pane under `node` except `keep`, and the split nodes.
+    fn freeTree(v: *Viewer, node: *Node, keep: ?*Pane) void {
+        switch (node.kind) {
+            .leaf => |p| if (p != keep) v.dropPane(p),
+            .split => |sp| {
+                v.freeTree(sp.a, keep);
+                v.freeTree(sp.b, keep);
+                v.gpa.destroy(node);
+            },
+        }
+    }
+
+    /// Opens a tab after the current one and focuses it.
+    pub fn newTab(v: *Viewer, path: ?[*:0]const u8) bool {
+        const p = v.newPane(null) orelse return false;
+        const t = v.gpa.create(Tab) catch {
+            v.dropPane(p);
+            return false;
+        };
+        t.* = .{ .root = p.node, .focus = p };
+        p.tab = t;
+        if (path) |pa| if (!v.openInto(p, pa)) {
+            v.dropPane(p);
+            v.gpa.destroy(t);
+            return false;
+        };
+        const at = if (v.tabs.items.len == 0) 0 else v.tab_idx + 1;
+        v.tabs.insert(v.gpa, at, t) catch {
+            v.dropPane(p);
+            v.gpa.destroy(t);
+            return false;
+        };
+        v.selectTab(at);
+        return true;
+    }
+
+    pub fn selectTab(v: *Viewer, i: usize) void {
+        if (i >= v.tabs.items.len) return;
+        // Panes in hidden tabs do not animate; land them first.
+        for (v.panes.items) |q| q.settle();
+        v.tab_idx = i;
+        v.p = v.tab().focus;
+        v.resetMode();
+        v.updateTitle();
+        v.queueDraw();
+    }
+
+    fn setFocus(v: *Viewer, p: *Pane) void {
+        if (v.p == p and v.tab().focus == p) return;
+        v.tab().focus = p;
+        v.p = p;
+        v.resetMode();
+        v.updateTitle();
+        v.queueDraw();
+    }
+
+    /// Splits the focused pane; the new pane goes right (`cols`) or below.
+    fn splitPane(v: *Viewer, cols: bool, path: ?[*:0]const u8) void {
+        const old = v.p;
+        const p = v.newPane(old) orelse return v.toast("Out of memory", .{});
+        const parent = v.gpa.create(Node) catch {
+            v.dropPane(p);
+            return v.toast("Out of memory", .{});
+        };
+        if (path) |pa| {
+            if (!v.openInto(p, pa)) {
+                v.gpa.destroy(parent);
+                return v.dropPane(p);
+            }
+        } else if (old.loaded) |*l| {
+            if (v.attach(p, l.buf)) p.pending_anchor = l.lay.anchor(old.sy);
+        }
+        const on = old.node;
+        parent.* = .{ .parent = on.parent, .kind = .{ .split = .{ .cols = cols, .a = on, .b = p.node } } };
+        v.replaceChild(on, parent);
+        on.parent = parent;
+        p.node.parent = parent;
+        v.setFocus(p);
+    }
+
+    /// Puts `new` where `old` hangs in its tab's tree.
+    fn replaceChild(v: *Viewer, old: *Node, new: *Node) void {
+        if (old.parent) |par| {
+            if (par.kind.split.a == old) par.kind.split.a = new else par.kind.split.b = new;
+        } else v.tab().root = new;
+    }
+
+    /// Unhooks `p`'s leaf from the current tab; its sibling takes the parent's place.
+    fn detach(v: *Viewer, p: *Pane) *Node {
+        const node = p.node;
+        const par = node.parent.?;
+        const sib = if (par.kind.split.a == node) par.kind.split.b else par.kind.split.a;
+        v.replaceChild(par, sib);
+        sib.parent = par.parent;
+        node.parent = null;
+        v.gpa.destroy(par);
+        return sib;
+    }
+
+    fn firstLeaf(node: *Node) *Pane {
+        var n = node;
+        while (true) switch (n.kind) {
+            .leaf => |p| return p,
+            .split => |sp| n = sp.a,
+        };
+    }
+
+    /// True when closing the panes flagged `closing` drops the last view of a
+    /// buffer with unsaved annotations. Clears the flags.
+    fn wouldLose(v: *Viewer) bool {
+        var lose = false;
+        for (v.panes.items) |q| {
+            const l = q.loaded orelse continue;
+            if (!q.closing or !l.buf.dirty) continue;
+            var kept = false;
+            for (v.panes.items) |o| if (!o.closing) if (o.loaded) |ol| if (ol.buf == l.buf) {
+                kept = true;
+            };
+            if (!kept) lose = true;
+        }
+        for (v.panes.items) |q| q.closing = false;
+        return lose;
+    }
+
+    /// Lets a lossy close through on the second try within 3 s.
+    fn confirm(v: *Viewer, lose: bool, force: bool, comptime again: []const u8) bool {
+        if (force or !lose) return true;
+        const now = c.g_get_monotonic_time();
+        if (now - v.quit_armed <= 3_000_000) {
+            v.quit_armed = 0;
+            return true;
+        }
+        v.quit_armed = now;
+        v.toast("Unsaved annotations \u{2014} :w to save, " ++ again ++ " to discard", .{});
+        return false;
+    }
+
+    /// Closes the focused pane, its tab when it was the last pane, and the
+    /// window after the last tab.
+    fn closePane(v: *Viewer, force: bool, comptime again: []const u8) void {
+        const p = v.p;
+        p.closing = true;
+        if (!v.confirm(v.wouldLose(), force, again)) return;
+        if (p.node.parent == null) return v.closeTab(true);
+        const sib = v.detach(p);
+        v.dropPane(p);
+        v.setFocus(firstLeaf(sib));
+    }
+
+    fn closeTab(v: *Viewer, force: bool) void {
+        const t = v.tab();
+        for (v.panes.items) |q| q.closing = q.tab == t;
+        if (!v.confirm(v.wouldLose(), force, ":tabclose!")) return;
+        if (v.tabs.items.len == 1) return c.gtk_window_destroy(@ptrCast(v.window));
+        v.freeTree(t.root, null);
+        v.gpa.destroy(t);
+        _ = v.tabs.orderedRemove(v.tab_idx);
+        v.selectTab(@min(v.tab_idx, v.tabs.items.len - 1));
+    }
+
+    fn quitAll(v: *Viewer, force: bool) void {
+        for (v.panes.items) |q| q.closing = true;
+        if (v.confirm(v.wouldLose(), force, ":qa!")) c.gtk_window_destroy(@ptrCast(v.window));
+    }
+
+    fn onlyPane(v: *Viewer, force: bool) void {
+        const t = v.tab();
+        if (t.root == v.p.node) return v.toast("Already the only pane", .{});
+        for (v.panes.items) |q| q.closing = q.tab == t and q != v.p;
+        if (!v.confirm(v.wouldLose(), force, ":only!")) return;
+        v.freeTree(t.root, v.p);
+        t.root = v.p.node;
+        v.p.node.parent = null;
+        v.queueDraw();
+    }
+
+    fn onlyTab(v: *Viewer, force: bool) void {
+        if (v.tabs.items.len == 1) return v.toast("Already the only tab", .{});
+        const t = v.tab();
+        for (v.panes.items) |q| q.closing = q.tab != t;
+        if (!v.confirm(v.wouldLose(), force, ":tabonly!")) return;
+        for (v.tabs.items) |o| if (o != t) {
+            v.freeTree(o.root, null);
+            v.gpa.destroy(o);
+        };
+        v.tabs.clearRetainingCapacity();
+        v.tabs.appendAssumeCapacity(t);
+        v.selectTab(0);
+    }
+
+    /// Moves the focused pane into a new tab of its own.
+    fn paneToTab(v: *Viewer) void {
+        const p = v.p;
+        if (p.node.parent == null) return v.toast("Already the only pane", .{});
+        const t = v.gpa.create(Tab) catch return v.toast("Out of memory", .{});
+        v.tabs.insert(v.gpa, v.tab_idx + 1, t) catch {
+            v.gpa.destroy(t);
+            return v.toast("Out of memory", .{});
+        };
+        const old = v.tab();
+        const sib = v.detach(p);
+        old.focus = firstLeaf(sib);
+        t.* = .{ .root = p.node, .focus = p };
+        p.tab = t;
+        v.selectTab(v.tab_idx + 1);
+    }
+
+    fn cycleTab(v: *Viewer, forward: bool, n: usize) void {
+        const len = v.tabs.items.len;
+        if (len == 1) return;
+        const k = n % len;
+        v.selectTab(if (forward) (v.tab_idx + k) % len else (v.tab_idx + len - k) % len);
+    }
+
+    /// Tab `n` (1-based, clamped), or the next tab when null.
+    fn gotoTab(v: *Viewer, n: ?u32) void {
+        const i = n orelse return v.cycleTab(true, 1);
+        v.selectTab(@min(@max(i, 1), v.tabs.items.len) - 1);
+    }
+
+    fn leaves(node: *Node, out: []*Pane, n: *usize) void {
+        switch (node.kind) {
+            .leaf => |p| if (n.* < out.len) {
+                out[n.*] = p;
+                n.* += 1;
+            },
+            .split => |sp| {
+                leaves(sp.a, out, n);
+                leaves(sp.b, out, n);
+            },
+        }
+    }
+
+    /// Next/previous pane in reading order, or pane `count` (1-based).
+    fn cyclePane(v: *Viewer, forward: bool, count: ?u32) void {
+        var buf: [256]*Pane = undefined;
+        var n: usize = 0;
+        leaves(v.tab().root, &buf, &n);
+        if (n < 2) return;
+        if (count) |k| return v.setFocus(buf[@min(@max(k, 1), n) - 1]);
+        const i = std.mem.indexOfScalar(*Pane, buf[0..n], v.p) orelse 0;
+        v.setFocus(buf[if (forward) (i + 1) % n else (i + n - 1) % n]);
+    }
+
+    const Dir = enum { left, down, up, right };
+
+    /// The nearest pane in direction `d` that overlaps the focused one.
+    fn focusDir(v: *Viewer, d: Dir, count: u32) void {
+        v.layoutTab();
+        var k: u32 = 0;
+        while (k < @max(count, 1)) : (k += 1) {
+            const a = v.p;
+            var best: ?*Pane = null;
+            var best_d: f64 = std.math.inf(f64);
+            for (v.panes.items) |q| {
+                if (q.tab != a.tab or q == a) continue;
+                const horiz = d == .left or d == .right;
+                const overlap = if (horiz)
+                    @min(a.y + a.h, q.y + q.h) - @max(a.y, q.y)
+                else
+                    @min(a.x + a.w, q.x + q.w) - @max(a.x, q.x);
+                if (overlap <= 0) continue;
+                const gap = switch (d) {
+                    .left => a.x - (q.x + q.w),
+                    .right => q.x - (a.x + a.w),
+                    .up => a.y - (q.y + q.h),
+                    .down => q.y - (a.y + a.h),
+                };
+                if (gap < -0.5) continue;
+                // Prefer the closest edge, then the pane aligned with ours.
+                const align_ = if (horiz) @abs(q.y - a.y) else @abs(q.x - a.x);
+                const score = gap * 1e4 + align_;
+                if (score < best_d) {
+                    best_d = score;
+                    best = q;
+                }
+            }
+            v.setFocus(best orelse break);
+        }
+    }
+
+    fn equalize(node: *Node) void {
+        switch (node.kind) {
+            .leaf => {},
+            .split => |*sp| {
+                sp.ratio = 0.5;
+                equalize(sp.a);
+                equalize(sp.b);
+            },
+        }
+    }
+
+    /// Grows the focused pane along the nearest split of the given axis.
+    fn resizePane(v: *Viewer, cols: bool, delta: f64) void {
+        var child = v.p.node;
+        while (child.parent) |par| : (child = par) {
+            const sp = &par.kind.split;
+            if (sp.cols != cols) continue;
+            const d = if (sp.a == child) delta else -delta;
+            sp.ratio = std.math.clamp(sp.ratio + d, 0.1, 0.9);
+            return v.queueDraw();
+        }
+    }
+
+    /// Assigns canvas rectangles to the current tab's panes.
+    fn layoutTab(v: *Viewer) void {
+        const w: f64 = @floatFromInt(c.gtk_widget_get_width(v.area));
+        const h: f64 = @floatFromInt(c.gtk_widget_get_height(v.area));
+        const top: f64 = if (v.tabs.items.len > 1) tab_h else 0;
+        layoutNode(v.tab().root, 0, top, w, @max(0, h - bar_h - top));
+    }
+
+    fn layoutNode(node: *Node, x: f64, y: f64, w: f64, h: f64) void {
+        switch (node.kind) {
+            .leaf => |p| {
+                p.x = x;
+                p.y = y;
+                p.w = w;
+                p.h = h;
+            },
+            .split => |sp| if (sp.cols) {
+                const wa = @round(@max(0, w - 1) * sp.ratio);
+                layoutNode(sp.a, x, y, wa, h);
+                layoutNode(sp.b, x + wa + 1, y, @max(0, w - wa - 1), h);
+            } else {
+                const ha = @round(@max(0, h - 1) * sp.ratio);
+                layoutNode(sp.a, x, y, w, ha);
+                layoutNode(sp.b, x, y + ha + 1, w, @max(0, h - ha - 1));
+            },
+        }
+    }
+
+    /// The pane of the current tab under canvas point (x, y).
+    fn paneAt(v: *Viewer, x: f64, y: f64) ?*Pane {
+        for (v.panes.items) |q| {
+            if (q.tab != v.tab()) continue;
+            if (x >= q.x and x < q.x + q.w and y >= q.y and y < q.y + q.h) return q;
+        }
+        return null;
+    }
+
+    fn splitCount(v: *Viewer) bool {
+        return v.tab().root.kind == .split;
     }
 
     fn openDialog(v: *Viewer) void {
@@ -315,85 +798,76 @@ pub const Viewer = struct {
     }
 
     fn doc(v: *Viewer) ?*Loaded {
-        return if (v.loaded) |*l| l else null;
+        return if (v.p.loaded) |*l| l else null;
     }
 
     // ── layout & scrolling ───────────────────────────────────────────────
 
     fn targetPpu(v: *Viewer, l: *Loaded) f64 {
-        return switch (v.zoom_mode) {
-            .fit_width => L.fitWidth(l.lay.maxSize().w, v.vw),
-            .fit_page => L.fitPage(l.lay.maxSize(), v.vw, v.vh),
-            .custom => v.zoom_pct / 100 * L.ppu_100,
+        return switch (v.p.zoom_mode) {
+            .fit_width => L.fitWidth(l.lay.maxSize().w, v.p.vw),
+            .fit_page => L.fitPage(l.lay.maxSize(), v.p.vw, v.p.vh),
+            .custom => v.p.zoom_pct / 100 * L.ppu_100,
         };
     }
 
     /// Recomputes the layout while keeping the viewport center in place.
     fn relayout(v: *Viewer) void {
         const l = v.doc() orelse return;
-        if (v.vw <= 0 or v.vh <= 0) return;
+        if (v.p.vw <= 0 or v.p.vh <= 0) return;
         const had = l.lay.total_h > 0;
         var anchor: ?L.Anchor = null;
         var fx: f64 = 0.5;
         if (had) {
-            anchor = l.lay.anchor(v.sy + v.vh / 2);
-            fx = (v.sx + v.vw / 2) / l.lay.docWidth();
+            anchor = l.lay.anchor(v.p.sy + v.p.vh / 2);
+            fx = (v.p.sx + v.p.vw / 2) / l.lay.docWidth();
         }
-        l.lay.update(v.targetPpu(l), v.vw);
-        v.zoom_pct = l.lay.ppu / L.ppu_100 * 100;
+        l.lay.update(v.targetPpu(l), v.p.vw);
+        v.p.zoom_pct = l.lay.ppu / L.ppu_100 * 100;
         if (anchor) |a| {
-            v.sy = l.lay.resolve(a) - v.vh / 2;
-            v.sx = fx * l.lay.docWidth() - v.vw / 2;
+            // A view resting at the top stays there; otherwise keep the centre.
+            v.p.sy = if (v.p.sy <= 0.5) 0 else l.lay.resolve(a) - v.p.vh / 2;
+            v.p.sx = fx * l.lay.docWidth() - v.p.vw / 2;
         } else {
-            v.sy = if (v.pending_anchor) |a| l.lay.resolve(a) else 0;
-            v.sx = (l.lay.docWidth() - v.vw) / 2;
-            v.pending_anchor = null;
+            v.p.sy = if (v.p.pending_anchor) |a| l.lay.resolve(a) else 0;
+            v.p.sx = (l.lay.docWidth() - v.p.vw) / 2;
+            v.p.pending_anchor = null;
         }
-        v.stopTick();
         const m = v.maxScroll();
-        v.sx = std.math.clamp(v.sx, 0, m[0]);
-        v.sy = std.math.clamp(v.sy, 0, m[1]);
-        v.tx = v.sx;
-        v.ty = v.sy;
+        v.p.sx = std.math.clamp(v.p.sx, 0, m[0]);
+        v.p.sy = std.math.clamp(v.p.sy, 0, m[1]);
+        v.p.tx = v.p.sx;
+        v.p.ty = v.p.sy;
     }
 
     fn maxScroll(v: *Viewer) [2]f64 {
         const l = v.doc() orelse return .{ 0, 0 };
-        return .{ @max(0, l.lay.docWidth() - v.vw), @max(0, l.lay.total_h - v.vh) };
+        return .{ @max(0, l.lay.docWidth() - v.p.vw), @max(0, l.lay.total_h - v.p.vh) };
     }
 
     fn scrollTo(v: *Viewer, x: f64, y: f64, animate: bool) void {
         const m = v.maxScroll();
-        v.tx = std.math.clamp(x, 0, m[0]);
-        v.ty = std.math.clamp(y, 0, m[1]);
+        v.p.tx = std.math.clamp(x, 0, m[0]);
+        v.p.ty = std.math.clamp(y, 0, m[1]);
         // Long jumps are instant; easing across many pages only blurs.
-        if (animate and @abs(v.ty - v.sy) < v.vh * 2) {
+        if (animate and @abs(v.p.ty - v.p.sy) < v.p.vh * 2) {
             if (v.tick_id == 0) {
                 v.last_frame = 0;
                 v.tick_id = c.gtk_widget_add_tick_callback(v.area, &onTick, v, null);
             }
-        } else {
-            v.stopTick();
-            v.sx = v.tx;
-            v.sy = v.ty;
-        }
+        } else v.p.settle();
         v.queueDraw();
     }
 
     fn scrollBy(v: *Viewer, dx: f64, dy: f64, animate: bool) void {
-        v.scrollTo(v.tx + dx, v.ty + dy, animate);
-    }
-
-    fn stopTick(v: *Viewer) void {
-        if (v.tick_id != 0) c.gtk_widget_remove_tick_callback(v.area, v.tick_id);
-        v.tick_id = 0;
+        v.scrollTo(v.p.tx + dx, v.p.ty + dy, animate);
     }
 
     fn currentPage(v: *Viewer) usize {
         const l = v.doc() orelse return 0;
         const m = v.maxScroll();
-        if (m[1] > 0 and v.ty >= m[1] - 0.5) return l.lay.sizes.len - 1;
-        return l.lay.pageAt(v.ty + v.vh * 0.4);
+        if (m[1] > 0 and v.p.ty >= m[1] - 0.5) return l.lay.sizes.len - 1;
+        return l.lay.pageAt(v.p.ty + v.p.vh * 0.4);
     }
 
     fn gotoPage(v: *Viewer, idx: usize, top: ?f64, push: bool) void {
@@ -401,42 +875,42 @@ pub const Viewer = struct {
         const i = @min(idx, l.lay.sizes.len - 1);
         if (push) v.pushJump();
         const y = if (top) |t| l.lay.offsets[i] + t * l.lay.ppu - 12 else l.lay.offsets[i] - L.gap;
-        v.scrollTo(v.tx, y, true);
+        v.scrollTo(v.p.tx, y, true);
     }
 
     fn pushJump(v: *Viewer) void {
-        v.pushJumpAt(v.ty);
+        v.pushJumpAt(v.p.ty);
     }
 
     fn pushJumpAt(v: *Viewer, y: f64) void {
         const l = v.doc() orelse return;
-        if (v.jumps_len == v.jumps.len) {
-            std.mem.copyForwards(L.Anchor, v.jumps[0 .. v.jumps.len - 1], v.jumps[1..]);
-            v.jumps_len -= 1;
+        if (v.p.jumps_len == v.p.jumps.len) {
+            std.mem.copyForwards(L.Anchor, v.p.jumps[0 .. v.p.jumps.len - 1], v.p.jumps[1..]);
+            v.p.jumps_len -= 1;
         }
-        v.jumps[v.jumps_len] = l.lay.anchor(y);
-        v.jumps_len += 1;
+        v.p.jumps[v.p.jumps_len] = l.lay.anchor(y);
+        v.p.jumps_len += 1;
     }
 
     fn jumpBack(v: *Viewer) void {
         const l = v.doc() orelse return;
-        if (v.jumps_len == 0) return v.toast("Jump list is empty", .{});
-        v.jumps_len -= 1;
-        v.scrollTo(v.tx, l.lay.resolve(v.jumps[v.jumps_len]), true);
+        if (v.p.jumps_len == 0) return v.toast("Jump list is empty", .{});
+        v.p.jumps_len -= 1;
+        v.scrollTo(v.p.tx, l.lay.resolve(v.p.jumps[v.p.jumps_len]), true);
     }
 
     fn setZoom(v: *Viewer, pct: f64) void {
         if (v.doc() == null) return;
-        v.zoom_mode = .custom;
-        v.zoom_pct = std.math.clamp(pct, zoom_min, zoom_max);
+        v.p.zoom_mode = .custom;
+        v.p.zoom_pct = std.math.clamp(pct, zoom_min, zoom_max);
         v.relayout();
         v.queueDraw();
-        v.toast("{d:.0}%", .{v.zoom_pct});
+        v.toast("{d:.0}%", .{v.p.zoom_pct});
     }
 
     fn setFit(v: *Viewer, m: ZoomMode) void {
         if (v.doc() == null) return;
-        v.zoom_mode = m;
+        v.p.zoom_mode = m;
         v.relayout();
         v.queueDraw();
         v.toast("{s}", .{if (m == .fit_width) "Fit width" else "Fit page"});
@@ -468,8 +942,8 @@ pub const Viewer = struct {
     fn renderOne(v: *Viewer) bool {
         const l = v.doc() orelse return false;
         const n = l.cache.len;
-        const first = l.lay.pageAt(v.sy);
-        const last = @min(l.lay.pageAt(v.sy + v.vh), first + 8);
+        const first = l.lay.pageAt(v.p.sy);
+        const last = @min(l.lay.pageAt(v.p.sy + v.p.vh), first + 8);
         const lo = first -| 1;
         const hi = @min(n - 1, last + 1);
         var pick: ?usize = null;
@@ -481,7 +955,7 @@ pub const Viewer = struct {
         if (pick == null and v.stale(l, lo)) pick = lo;
         if (pick) |p| {
             const scale = v.renderScale(l, p);
-            const surf = l.doc.render(p, scale, v.dark) orelse return false;
+            const surf = l.buf.doc.render(p, scale, v.dark) orelse return false;
             if (l.cache[p]) |old| c.cairo_surface_destroy(old.surface);
             l.cache[p] = .{ .surface = surf, .scale = scale, .dark = v.dark };
             v.queueDraw();
@@ -537,36 +1011,36 @@ pub const Viewer = struct {
         switch (r.action) {
             .none, .pending => {},
             .cancel => {
-                v.matches.clearRetainingCapacity();
-                v.match_idx = null;
+                v.p.matches.clearRetainingCapacity();
+                v.p.match_idx = null;
             },
             .scroll_down => v.scrollBy(0, step_px * nf, true),
             .scroll_up => v.scrollBy(0, -step_px * nf, true),
             .scroll_left => v.scrollBy(-step_px * nf, 0, true),
             .scroll_right => v.scrollBy(step_px * nf, 0, true),
-            .half_down => v.scrollBy(0, v.vh / 2 * nf, true),
-            .half_up => v.scrollBy(0, -v.vh / 2 * nf, true),
-            .screen_down => v.scrollBy(0, (v.vh - 48) * nf, true),
-            .screen_up => v.scrollBy(0, -(v.vh - 48) * nf, true),
+            .half_down => v.scrollBy(0, v.p.vh / 2 * nf, true),
+            .half_up => v.scrollBy(0, -v.p.vh / 2 * nf, true),
+            .screen_down => v.scrollBy(0, (v.p.vh - 48) * nf, true),
+            .screen_up => v.scrollBy(0, -(v.p.vh - 48) * nf, true),
             .next_page => v.gotoPage(v.currentPage() + n, null, false),
             .prev_page => {
                 const l = v.doc() orelse return;
                 const cur = v.currentPage();
                 // A partially scrolled page counts as the first step back.
-                const base = if (l.lay.offsets[cur] - L.gap < v.ty - 2) cur + 1 else cur;
+                const base = if (l.lay.offsets[cur] - L.gap < v.p.ty - 2) cur + 1 else cur;
                 v.gotoPage(base -| n, null, false);
             },
             .goto_first => {
                 v.pushJump();
-                v.scrollTo(v.tx, 0, true);
+                v.scrollTo(v.p.tx, 0, true);
             },
             .goto_last => {
                 v.pushJump();
-                v.scrollTo(v.tx, v.maxScroll()[1], true);
+                v.scrollTo(v.p.tx, v.maxScroll()[1], true);
             },
             .goto_page => v.gotoPage(n -| 1, null, true),
-            .zoom_in => v.setZoom(v.zoom_pct * std.math.pow(f64, 1.15, nf)),
-            .zoom_out => v.setZoom(v.zoom_pct / std.math.pow(f64, 1.15, nf)),
+            .zoom_in => v.setZoom(v.p.zoom_pct * std.math.pow(f64, 1.15, nf)),
+            .zoom_out => v.setZoom(v.p.zoom_pct / std.math.pow(f64, 1.15, nf)),
             .zoom_reset => v.setZoom(100),
             .fit_width => v.setFit(.fit_width),
             .fit_page => v.setFit(.fit_page),
@@ -585,9 +1059,30 @@ pub const Viewer = struct {
             .visual => v.startVisual(),
             .annots => v.openAnnots(),
             .jump_back => v.jumpBack(),
-            .reload => if (v.allowDiscard(false, ":reload!")) v.reload(),
-            .open => if (v.allowDiscard(false, ":open! <path>")) v.openDialog(),
-            .quit => v.quit(false),
+            .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) v.reload(),
+            .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
+            .quit => v.closePane(false, "q again"),
+            .tab_next => if (r.count) |k| v.gotoTab(k) else v.cycleTab(true, 1),
+            .tab_prev => v.cycleTab(false, n),
+            .split_rows => v.splitPane(false, null),
+            .split_cols => v.splitPane(true, null),
+            .focus_left => v.focusDir(.left, n),
+            .focus_down => v.focusDir(.down, n),
+            .focus_up => v.focusDir(.up, n),
+            .focus_right => v.focusDir(.right, n),
+            .focus_next => v.cyclePane(true, r.count),
+            .focus_prev => v.cyclePane(false, r.count),
+            .close_pane => v.closePane(false, "^w q again"),
+            .only_pane => v.onlyPane(false),
+            .equalize => {
+                equalize(v.tab().root);
+                v.queueDraw();
+            },
+            .grow_h => v.resizePane(false, 0.05 * nf),
+            .shrink_h => v.resizePane(false, -0.05 * nf),
+            .grow_w => v.resizePane(true, 0.05 * nf),
+            .shrink_w => v.resizePane(true, -0.05 * nf),
+            .pane_to_tab => v.paneToTab(),
         }
     }
 
@@ -641,14 +1136,34 @@ pub const Viewer = struct {
         switch (input.parseCommand(text)) {
             .empty => {},
             .unknown => v.toast("Unknown command: {s}", .{text}),
-            .quit => |force| v.quit(force),
+            .quit => |force| v.closePane(force, ":q again"),
+            .quit_all => |force| v.quitAll(force),
             .write => |p| _ = v.write(p),
-            .write_quit => if (v.write("")) c.gtk_window_destroy(@ptrCast(v.window)),
+            .write_quit => if (v.write("")) v.closePane(true, ""),
             .open => |o| {
-                if (!v.allowDiscard(o.force, ":open! <path>")) return;
+                if (!v.allowDiscard(v.openLoses(), o.force, ":open! <path>")) return;
                 var buf: [4096]u8 = undefined;
                 _ = v.openPath((expandPath(o.path, &buf) orelse return v.toast("Path too long", .{})).ptr);
             },
+            .split => |sp| {
+                var buf: [4096]u8 = undefined;
+                if (sp.path.len == 0) return v.splitPane(sp.cols, null);
+                v.splitPane(sp.cols, (expandPath(sp.path, &buf) orelse return v.toast("Path too long", .{})).ptr);
+            },
+            .close => |force| if (v.p.node.parent == null) v.toast("Cannot close the last pane of a tab", .{}) else v.closePane(force, ":close!"),
+            .only => |force| v.onlyPane(force),
+            .tab_new => |p| {
+                var buf: [4096]u8 = undefined;
+                if (p.len == 0) {
+                    _ = v.newTab(null);
+                    return;
+                }
+                _ = v.newTab((expandPath(p, &buf) orelse return v.toast("Path too long", .{})).ptr);
+            },
+            .tab_close => |force| if (v.tabs.items.len == 1) v.toast("Cannot close the last tab", .{}) else v.closeTab(force),
+            .tab_only => |force| v.onlyTab(force),
+            .tab_next => |k| v.gotoTab(k),
+            .tab_prev => |k| v.cycleTab(false, k),
             .annots => v.openAnnots(),
             .page => |n| v.gotoPage(n -| 1, null, true),
             .zoom => |z| v.setZoom(z),
@@ -658,28 +1173,24 @@ pub const Viewer = struct {
             .help => v.mode = .help,
             .outline => v.openOutline(),
             .fullscreen => v.toggleFullscreen(),
-            .reload => |force| if (v.allowDiscard(force, ":reload!")) v.reload(),
+            .reload => |force| if (v.allowDiscard(v.reloadLoses(), force, ":reload!")) v.reload(),
         }
     }
 
-    fn quit(v: *Viewer, force: bool) void {
-        if (!force and v.unsaved()) {
-            const now = c.g_get_monotonic_time();
-            if (now - v.quit_armed > 3_000_000) {
-                v.quit_armed = now;
-                return v.toast("Unsaved annotations \u{2014} :w to save, q again to discard", .{});
-            }
-        }
-        c.gtk_window_destroy(@ptrCast(v.window));
+    /// Replacing the focused pane's document drops its last view.
+    fn openLoses(v: *Viewer) bool {
+        v.p.closing = true;
+        return v.wouldLose();
     }
 
-    fn unsaved(v: *Viewer) bool {
-        return if (v.doc()) |l| l.dirty else false;
+    /// Reloading replaces the buffer in every pane that shows it.
+    fn reloadLoses(v: *Viewer) bool {
+        return if (v.doc()) |l| l.buf.dirty else false;
     }
 
     /// False (with a hint naming `force_cmd`) when unsaved annotations would be lost.
-    fn allowDiscard(v: *Viewer, force: bool, comptime force_cmd: []const u8) bool {
-        if (force or !v.unsaved()) return true;
+    fn allowDiscard(v: *Viewer, lose: bool, force: bool, comptime force_cmd: []const u8) bool {
+        if (force or !lose) return true;
         v.toast("Unsaved annotations \u{2014} :w first, or " ++ force_cmd, .{});
         return false;
     }
@@ -691,16 +1202,16 @@ pub const Viewer = struct {
             return false;
         };
         var buf: [4096]u8 = undefined;
-        const target = expandPath(if (arg.len > 0) arg else l.doc.path, &buf) orelse {
+        const target = expandPath(if (arg.len > 0) arg else l.buf.doc.path, &buf) orelse {
             v.toast("Path too long", .{});
             return false;
         };
         var err = std.mem.zeroes([512]u8);
-        l.doc.save(target.ptr, &err) catch {
+        l.buf.doc.save(target.ptr, &err) catch {
             v.toast("Cannot save: {s}", .{std.mem.sliceTo(&err, 0)});
             return false;
         };
-        if (std.mem.eql(u8, target, l.doc.path)) l.dirty = false;
+        if (std.mem.eql(u8, target, l.buf.doc.path)) l.buf.dirty = false;
         v.toast("Saved {s}", .{std.fs.path.basename(target)});
         return true;
     }
@@ -721,48 +1232,48 @@ pub const Viewer = struct {
         for (q) |ch| if (std.ascii.isUpper(ch)) {
             case_sensitive = true;
         };
-        v.matches.clearRetainingCapacity();
-        v.match_idx = null;
-        for (0..l.doc.pages.len) |i| l.doc.search(i, q.ptr, case_sensitive, &v.matches) catch break;
-        if (v.matches.items.len == 0) return v.toast("No matches for \u{201c}{s}\u{201d}", .{q});
+        v.p.matches.clearRetainingCapacity();
+        v.p.match_idx = null;
+        for (0..l.buf.doc.pages.len) |i| l.buf.doc.search(i, q.ptr, case_sensitive, &v.p.matches) catch break;
+        if (v.p.matches.items.len == 0) return v.toast("No matches for \u{201c}{s}\u{201d}", .{q});
         var idx: usize = 0;
-        for (v.matches.items, 0..) |m, i| {
-            if (l.lay.offsets[m.page] + m.rect.y * l.lay.ppu >= v.ty) {
+        for (v.p.matches.items, 0..) |m, i| {
+            if (l.lay.offsets[m.page] + m.rect.y * l.lay.ppu >= v.p.ty) {
                 idx = i;
                 break;
             }
         }
-        v.match_idx = idx;
+        v.p.match_idx = idx;
         v.pushJump();
         v.showMatch();
-        v.toast("{d} of {d} matches", .{ idx + 1, v.matches.items.len });
+        v.toast("{d} of {d} matches", .{ idx + 1, v.p.matches.items.len });
     }
 
     fn nextMatch(v: *Viewer, forward: bool, count: u32) void {
-        const total = v.matches.items.len;
+        const total = v.p.matches.items.len;
         if (total == 0) {
             if (v.query_len > 0) return v.runSearch("");
             return v.toast("No active search", .{});
         }
-        const cur = v.match_idx orelse 0;
+        const cur = v.p.match_idx orelse 0;
         const step = count % total;
         const next = if (forward) (cur + step) % total else (cur + total - step) % total;
         const wrapped = if (forward) next < cur else next > cur;
-        v.match_idx = next;
+        v.p.match_idx = next;
         v.showMatch();
         v.toast("{d} of {d}{s}", .{ next + 1, total, if (wrapped) "  \u{00b7}  wrapped" else "" });
     }
 
     fn showMatch(v: *Viewer) void {
         const l = v.doc() orelse return;
-        const m = v.matches.items[v.match_idx orelse return];
+        const m = v.p.matches.items[v.p.match_idx orelse return];
         const r = l.lay.pageRect(m.page);
         const y = r.y + m.rect.y * l.lay.ppu;
         const x = r.x + m.rect.x * l.lay.ppu;
-        var ty = v.ty;
-        var tx = v.tx;
-        if (y < ty + v.vh * 0.1 or y > ty + v.vh * 0.8) ty = y - v.vh * 0.3;
-        if (x < tx or x > tx + v.vw - 60) tx = x - v.vw * 0.3;
+        var ty = v.p.ty;
+        var tx = v.p.tx;
+        if (y < ty + v.p.vh * 0.1 or y > ty + v.p.vh * 0.8) ty = y - v.p.vh * 0.3;
+        if (x < tx or x > tx + v.p.vw - 60) tx = x - v.p.vw * 0.3;
         v.scrollTo(tx, ty, true);
     }
 
@@ -770,10 +1281,10 @@ pub const Viewer = struct {
 
     fn openOutline(v: *Viewer) void {
         const l = v.doc() orelse return v.toast("No document", .{});
-        if (l.doc.outline.len == 0) return v.toast("This document has no outline", .{});
+        if (l.buf.doc.outline.len == 0) return v.toast("This document has no outline", .{});
         const cur = v.currentPage();
         v.outline_sel = 0;
-        for (l.doc.outline, 0..) |e, i| {
+        for (l.buf.doc.outline, 0..) |e, i| {
             const t = e.target orelse continue;
             if (t == .page and t.page.index <= cur) v.outline_sel = i;
         }
@@ -783,7 +1294,7 @@ pub const Viewer = struct {
 
     fn outlineKey(v: *Viewer, key: input.Key) void {
         const l = v.doc() orelse return;
-        const n = l.doc.outline.len;
+        const n = l.buf.doc.outline.len;
         const sel = v.outline_sel;
         var next: usize = sel;
         if (key.special) |s| switch (s) {
@@ -815,7 +1326,7 @@ pub const Viewer = struct {
     fn followOutline(v: *Viewer) void {
         const l = v.doc() orelse return;
         v.mode = .normal;
-        if (l.doc.outline[v.outline_sel].target) |t| v.follow(t);
+        if (l.buf.doc.outline[v.outline_sel].target) |t| v.follow(t);
     }
 
     // ── link hints ──────────────────────────────────────────────────────
@@ -828,16 +1339,16 @@ pub const Viewer = struct {
     fn startHints(v: *Viewer) void {
         const l = v.doc() orelse return;
         v.clearLinks();
-        const first = l.lay.pageAt(v.sy);
-        const last = l.lay.pageAt(v.sy + v.vh);
-        for (first..last + 1) |i| l.doc.links(i, &v.links) catch {};
+        const first = l.lay.pageAt(v.p.sy);
+        const last = l.lay.pageAt(v.p.sy + v.p.vh);
+        for (first..last + 1) |i| l.buf.doc.links(i, &v.links) catch {};
         // Keep only links that are on screen.
         var keep: usize = 0;
         for (v.links.items) |lk| {
             const r = l.lay.pageRect(lk.page);
-            const x = r.x + lk.rect.x * l.lay.ppu - v.sx;
-            const y = r.y + lk.rect.y * l.lay.ppu - v.sy;
-            if (y + lk.rect.h * l.lay.ppu < 0 or y > v.vh or x + lk.rect.w * l.lay.ppu < 0 or x > v.vw) {
+            const x = r.x + lk.rect.x * l.lay.ppu - v.p.sx;
+            const y = r.y + lk.rect.y * l.lay.ppu - v.p.sy;
+            if (y + lk.rect.h * l.lay.ppu < 0 or y > v.p.vh or x + lk.rect.w * l.lay.ppu < 0 or x > v.p.vw) {
                 lk.target.deinit(v.gpa);
             } else {
                 v.links.items[keep] = lk;
@@ -904,8 +1415,8 @@ pub const Viewer = struct {
 
     fn pageText(v: *Viewer, l: *Loaded, i: usize) ?*pagetext.PageText {
         _ = v;
-        if (l.texts[i] == null) l.texts[i] = l.doc.pageText(i) catch return null;
-        return &l.texts[i].?;
+        if (l.buf.texts[i] == null) l.buf.texts[i] = l.buf.doc.pageText(i) catch return null;
+        return &l.buf.texts[i].?;
     }
 
     fn startVisual(v: *Viewer) void {
@@ -914,7 +1425,7 @@ pub const Viewer = struct {
         const pt = v.pageText(l, i) orelse return v.toast("Cannot read the page text", .{});
         if (pt.chars.len == 0) return v.toast("No selectable text on page {d}", .{i + 1});
         const r = l.lay.pageRect(i);
-        const k = pt.firstBelow(@max(0, (v.ty - r.y) / l.lay.ppu));
+        const k = pt.firstBelow(@max(0, (v.p.ty - r.y) / l.lay.ppu));
         v.sel = .{ .page = i, .anchor = k, .cursor = k };
         v.vcount = 0;
         v.mode = .visual;
@@ -996,11 +1507,11 @@ pub const Viewer = struct {
         const ppu = l.lay.ppu;
         const y = r.y + ch.y * ppu;
         const x = r.x + ch.x * ppu;
-        var tx = v.tx;
-        var ty = v.ty;
-        if (y < ty + 24) ty = y - v.vh * 0.25 else if (y + ch.h * ppu > ty + v.vh - 24) ty = y + ch.h * ppu - v.vh * 0.75;
-        if (x < tx + 16 or x > tx + v.vw - 32) tx = x - v.vw * 0.3;
-        if (tx != v.tx or ty != v.ty) v.scrollTo(tx, ty, true);
+        var tx = v.p.tx;
+        var ty = v.p.ty;
+        if (y < ty + 24) ty = y - v.p.vh * 0.25 else if (y + ch.h * ppu > ty + v.p.vh - 24) ty = y + ch.h * ppu - v.p.vh * 0.75;
+        if (x < tx + 16 or x > tx + v.p.vw - 32) tx = x - v.p.vw * 0.3;
+        if (tx != v.p.tx or ty != v.p.ty) v.scrollTo(tx, ty, true);
     }
 
     fn copySelection(v: *Viewer) void {
@@ -1026,12 +1537,12 @@ pub const Viewer = struct {
 
     fn pageAnnots(v: *Viewer, l: *Loaded, i: usize) []docmod.Annot {
         _ = v;
-        if (l.annots[i] == null) {
+        if (l.buf.annots[i] == null) {
             var list: std.ArrayList(docmod.Annot) = .empty;
-            l.doc.annots(i, &list) catch {};
-            l.annots[i] = list;
+            l.buf.doc.annots(i, &list) catch {};
+            l.buf.annots[i] = list;
         }
-        return l.annots[i].?.items;
+        return l.buf.annots[i].?.items;
     }
 
     fn annotAt(v: *Viewer, l: *Loaded, ref: AnnotRef) ?*docmod.Annot {
@@ -1041,14 +1552,16 @@ pub const Viewer = struct {
 
     /// Drops page `i`'s cached annotations and re-renders it after an edit.
     fn annotChanged(v: *Viewer, l: *Loaded, i: usize) void {
-        if (l.annots[i]) |*list| {
+        if (l.buf.annots[i]) |*list| {
             for (list.items) |a| a.deinit(v.gpa);
             list.deinit(v.gpa);
         }
-        l.annots[i] = null;
-        if (l.cache[i]) |*e| e.scale = 0;
-        l.dirty = true;
-        v.hover = null;
+        l.buf.annots[i] = null;
+        for (v.panes.items) |q| if (q.loaded) |ql| if (ql.buf == l.buf) {
+            if (ql.cache[i]) |*e| e.scale = 0;
+            q.hover = null;
+        };
+        l.buf.dirty = true;
         v.scheduleRender();
         v.queueDraw();
     }
@@ -1060,7 +1573,7 @@ pub const Viewer = struct {
         var rects: std.ArrayList(L.Rect) = .empty;
         defer rects.deinit(v.gpa);
         pt.selectionRects(v.gpa, sel.anchor, sel.cursor, &rects) catch return;
-        l.doc.addMarkup(sel.page, kind, rects.items, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
+        l.buf.doc.addMarkup(sel.page, kind, rects.items, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
         v.annotChanged(l, sel.page);
         const word: []const u8 = switch (kind) {
             .highlight => if (contents.len > 0) "Comment" else "Highlight",
@@ -1089,13 +1602,13 @@ pub const Viewer = struct {
             .markup => |m| v.createMarkup(m.sel, m.kind, s),
             .sticky => |p| {
                 if (s.len == 0) return v.toast("Empty note discarded", .{});
-                l.doc.addNote(p.page, p.x, p.y, s) catch return v.toast("Cannot add the note", .{});
+                l.buf.doc.addNote(p.page, p.x, p.y, s) catch return v.toast("Cannot add the note", .{});
                 v.annotChanged(l, p.page);
                 v.toast("Note added  \u{00b7}  :w to save", .{});
             },
             .edit => |ref| {
                 const a = v.annotAt(l, ref) orelse return;
-                l.doc.setContents(a.*, s);
+                l.buf.doc.setContents(a.*, s);
                 v.annotChanged(l, ref.page);
                 v.rebuildAnnotList();
                 v.mode = .annots;
@@ -1107,7 +1620,7 @@ pub const Viewer = struct {
     fn rebuildAnnotList(v: *Viewer) void {
         const l = v.doc() orelse return;
         v.annot_list.clearRetainingCapacity();
-        for (0..l.doc.pages.len) |i| {
+        for (0..l.buf.doc.pages.len) |i| {
             for (0..v.pageAnnots(l, i).len) |k| v.annot_list.append(v.gpa, .{ .page = i, .idx = k }) catch return;
         }
         if (v.annot_sel >= v.annot_list.items.len) v.annot_sel = v.annot_list.items.len -| 1;
@@ -1125,7 +1638,7 @@ pub const Viewer = struct {
             break;
         };
         v.annot_top = v.annot_sel -| 4;
-        v.annot_origin = v.ty;
+        v.annot_origin = v.p.ty;
         v.mode = .annots;
     }
 
@@ -1134,7 +1647,7 @@ pub const Viewer = struct {
         const a = v.annotAt(l, ref) orelse return;
         const r = l.lay.pageRect(ref.page);
         const y = r.y + a.rect.y * l.lay.ppu;
-        if (y < v.ty + v.vh * 0.1 or y > v.ty + v.vh * 0.8) v.scrollTo(v.tx, y - v.vh * 0.3, true);
+        if (y < v.p.ty + v.p.vh * 0.1 or y > v.p.ty + v.p.vh * 0.8) v.scrollTo(v.p.tx, y - v.p.vh * 0.3, true);
     }
 
     fn annotsKey(v: *Viewer, key: input.Key) void {
@@ -1189,7 +1702,7 @@ pub const Viewer = struct {
     /// Leaves the panel and returns to where it was opened.
     fn closeAnnots(v: *Viewer) void {
         v.mode = .normal;
-        v.scrollTo(v.tx, v.annot_origin, true);
+        v.scrollTo(v.p.tx, v.annot_origin, true);
     }
 
     fn followAnnot(v: *Viewer) void {
@@ -1202,7 +1715,7 @@ pub const Viewer = struct {
         const ref = v.annot_list.items[v.annot_sel];
         const a = v.annotAt(l, ref) orelse return;
         const kind = a.kind;
-        l.doc.removeAnnot(a.*);
+        l.buf.doc.removeAnnot(a.*);
         v.annotChanged(l, ref.page);
         v.rebuildAnnotList();
         if (v.annot_list.items.len == 0) v.mode = .normal;
@@ -1211,10 +1724,10 @@ pub const Viewer = struct {
 
     /// Page coordinates (points) under the widget point (x, y), if on a page.
     fn pagePoint(v: *Viewer, x: f64, y: f64) ?PagePoint {
-        if (y > v.vh) return null;
+        if (y > v.p.vh) return null;
         const l = v.doc() orelse return null;
-        const dx = x + v.sx;
-        const dy = y + v.sy;
+        const dx = x + v.p.sx;
+        const dy = y + v.p.sy;
         const i = l.lay.pageAt(dy);
         const r = l.lay.pageRect(i);
         if (dx < r.x or dx > r.x + r.w or dy < r.y or dy > r.y + r.h) return null;
@@ -1238,9 +1751,9 @@ pub const Viewer = struct {
             v.text_cursor = on_text;
             c.gtk_widget_set_cursor_from_name(v.area, if (on_text) "text" else null);
         }
-        const same = if (found) |f| (if (v.hover) |h| f.page == h.page and f.idx == h.idx else false) else v.hover == null;
+        const same = if (found) |f| (if (v.p.hover) |h| f.page == h.page and f.idx == h.idx else false) else v.p.hover == null;
         if (!same) {
-            v.hover = found;
+            v.p.hover = found;
             v.queueDraw();
         }
     }
@@ -1263,33 +1776,141 @@ pub const Viewer = struct {
     fn draw(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
         v.updateDeviceScale();
         const vh = @max(0, h - bar_h);
-        if (w != v.vw or vh != v.vh or v.layout_dirty) {
-            v.vw = w;
-            v.vh = vh;
-            v.layout_dirty = false;
-            v.relayout();
-        }
-        setColor(cr, theme.canvas, 1);
+        v.layoutTab();
+        // Panes paint over this; the 1px gaps between them stay as dividers.
+        setColor(cr, theme.border, 1);
         c.cairo_paint(cr);
-
-        c.cairo_save(cr);
-        c.cairo_rectangle(cr, 0, 0, w, vh);
-        c.cairo_clip(cr);
-        if (v.doc()) |l| {
-            v.drawPages(cr, l);
-            v.drawScrollbar(cr, l, w, vh);
-            if (v.mode == .normal or v.mode == .visual) v.drawHover(cr, l, w);
-        } else v.drawEmpty(cr, w, vh);
-        switch (v.mode) {
-            .outline => v.drawOutline(cr, w, vh),
-            .annots => v.drawAnnots(cr, w, vh),
-            .help => v.drawHelp(cr, w, vh),
-            else => {},
+        if (v.tabs.items.len > 1) v.drawTabs(cr, w);
+        v.drawNode(cr, v.tab().root);
+        if (v.mode == .help) {
+            c.cairo_save(cr);
+            c.cairo_rectangle(cr, 0, 0, w, vh);
+            c.cairo_clip(cr);
+            v.drawHelp(cr, w, vh);
+            c.cairo_restore(cr);
         }
-        c.cairo_restore(cr);
-
         v.drawBar(cr, w, h);
         v.drawToast(cr, w, vh);
+    }
+
+    fn drawNode(v: *Viewer, cr: *c.cairo_t, node: *Node) void {
+        switch (node.kind) {
+            .leaf => |p| v.drawPane(cr, p),
+            .split => |sp| {
+                v.drawNode(cr, sp.a);
+                v.drawNode(cr, sp.b);
+            },
+        }
+    }
+
+    fn drawPane(v: *Viewer, cr: *c.cairo_t, p: *Pane) void {
+        const saved = v.p;
+        v.p = p;
+        defer v.p = saved;
+        const focused = p == v.tab().focus;
+        if (p.w != p.vw or p.h != p.vh or p.layout_dirty) {
+            p.vw = p.w;
+            p.vh = p.h;
+            p.layout_dirty = false;
+            v.relayout();
+        }
+        c.cairo_save(cr);
+        defer c.cairo_restore(cr);
+        c.cairo_translate(cr, p.x, p.y);
+        c.cairo_rectangle(cr, 0, 0, p.w, p.h);
+        c.cairo_clip(cr);
+        setColor(cr, theme.canvas, 1);
+        c.cairo_paint(cr);
+        if (v.doc()) |l| {
+            v.drawPages(cr, l);
+            v.drawScrollbar(cr, l, p.w, p.h);
+            if (v.mode == .normal or v.mode == .visual) v.drawHover(cr, l, p.w);
+        } else v.drawEmpty(cr, p.w, p.h);
+        const panel = focused and (v.mode == .outline or v.mode == .annots);
+        if (focused) switch (v.mode) {
+            .outline => v.drawOutline(cr, p.w, p.h),
+            .annots => v.drawAnnots(cr, p.w, p.h),
+            else => {},
+        };
+        if (!v.splitCount()) return;
+        if (!focused) {
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+            c.cairo_paint(cr);
+        }
+        if (!panel) v.drawPaneLabel(cr, focused);
+    }
+
+    /// File name and page in the corner of each pane of a split tab.
+    fn drawPaneLabel(v: *Viewer, cr: *c.cairo_t, focused: bool) void {
+        const p = v.p;
+        var buf: [320]u8 = undefined;
+        const txt = if (v.doc()) |l|
+            std.fmt.bufPrint(&buf, "{s}  {d}/{d}", .{ std.fs.path.basename(l.buf.doc.path), v.currentPage() + 1, l.lay.sizes.len }) catch "?"
+        else
+            "Empty";
+        const tw = @min(measure(cr, txt, v.f_ui), @max(20, p.w - 80));
+        const bw = tw + 22;
+        const bx = p.w - bw - 16;
+        const by: f64 = 10;
+        roundRect(cr, bx, by, bw, 22, 11);
+        setColor(cr, theme.panel, 0.88);
+        c.cairo_fill_preserve(cr);
+        setColor(cr, if (focused) theme.accent else theme.border, if (focused) 0.8 else 1);
+        c.cairo_set_line_width(cr, 1);
+        c.cairo_stroke(cr);
+        _ = drawText(cr, txt, v.f_ui, bx + 11, by + 11, if (focused) theme.fg else theme.muted, 1, tw);
+    }
+
+    fn tabWidth(v: *Viewer, w: f64) f64 {
+        return @min(240, (w - 12) / @as(f64, @floatFromInt(v.tabs.items.len)));
+    }
+
+    fn tabAt(v: *Viewer, x: f64, w: f64) ?usize {
+        if (x < 6) return null;
+        const i: usize = @intFromFloat((x - 6) / v.tabWidth(w));
+        return if (i < v.tabs.items.len) i else null;
+    }
+
+    fn drawTabs(v: *Viewer, cr: *c.cairo_t, w: f64) void {
+        setColor(cr, theme.panel, 1);
+        c.cairo_rectangle(cr, 0, 0, w, tab_h - 1);
+        c.cairo_fill(cr);
+        const tw = v.tabWidth(w);
+        const mid = tab_h / 2 - 0.5;
+        for (v.tabs.items, 0..) |t, i| {
+            const x = 6 + @as(f64, @floatFromInt(i)) * tw;
+            const active = i == v.tab_idx;
+            if (active) {
+                roundRect(cr, x + 2, 5, tw - 4, tab_h - 11, 7);
+                setColor(cr, theme.panel_hi, 1);
+                c.cairo_fill(cr);
+                roundRect(cr, x + 14, tab_h - 4, tw - 28, 2, 1);
+                setColor(cr, theme.accent, 1);
+                c.cairo_fill(cr);
+            }
+            var nbuf: [16]u8 = undefined;
+            const num = std.fmt.bufPrint(&nbuf, "{d}", .{i + 1}) catch "";
+            const nx = x + 14 + drawText(cr, num, v.f_mono, x + 14, mid, if (active) theme.accent else theme.muted, 1, null) + 8;
+
+            var dirty = false;
+            var count: usize = 0;
+            for (v.panes.items) |q| if (q.tab == t) {
+                count += 1;
+                if (q.loaded) |l| dirty = dirty or l.buf.dirty;
+            };
+            var mbuf: [16]u8 = undefined;
+            const more = if (count > 1) std.fmt.bufPrint(&mbuf, "+{d}", .{count - 1}) catch "" else "";
+            const right = x + tw - 14 - (if (dirty) @as(f64, 12) else 0);
+            const mw = if (more.len > 0) measure(cr, more, v.f_mono) + 8 else 0;
+            const name = if (t.focus.loaded) |l| std.fs.path.basename(l.buf.doc.path) else "Empty";
+            const name_w = drawText(cr, name, v.f_ui, nx, mid, theme.fg, if (active) 1 else 0.6, @max(10, right - mw - nx));
+            if (more.len > 0) _ = drawText(cr, more, v.f_mono, nx + name_w + 8, mid, theme.muted, 1, null);
+            if (dirty) {
+                c.cairo_arc(cr, x + tw - 18, mid, 3.5, 0, 2 * pi);
+                setColor(cr, theme.match, 1);
+                c.cairo_fill(cr);
+            }
+        }
     }
 
     fn updateDeviceScale(v: *Viewer) void {
@@ -1307,15 +1928,15 @@ pub const Viewer = struct {
     }
 
     fn drawPages(v: *Viewer, cr: *c.cairo_t, l: *Loaded) void {
-        const bottom = v.sy + v.vh;
+        const bottom = v.p.sy + v.p.vh;
         const ppu = l.lay.ppu;
         var need_render = false;
-        var i = l.lay.pageAt(v.sy);
+        var i = l.lay.pageAt(v.p.sy);
         while (i < l.lay.sizes.len) : (i += 1) {
             const r = l.lay.pageRect(i);
             if (r.y > bottom) break;
-            const x = v.snap(r.x - v.sx);
-            const y = v.snap(r.y - v.sy);
+            const x = v.snap(r.x - v.p.sx);
+            const y = v.snap(r.y - v.p.sy);
 
             // Soft shadow.
             var k: f64 = 1;
@@ -1343,9 +1964,9 @@ pub const Viewer = struct {
                 need_render = true;
             }
 
-            for (v.matches.items, 0..) |m, mi| {
+            for (v.p.matches.items, 0..) |m, mi| {
                 if (m.page != i) continue;
-                const current = v.match_idx == mi;
+                const current = v.p.match_idx == mi;
                 roundRect(cr, x + m.rect.x * ppu - 1.5, y + m.rect.y * ppu - 1.5, m.rect.w * ppu + 3, m.rect.h * ppu + 3, 3);
                 if (current) {
                     setColor(cr, theme.accent, 0.35);
@@ -1359,8 +1980,10 @@ pub const Viewer = struct {
                 }
             }
 
-            if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
-            v.drawAnnotMarks(cr, l, i, x, y);
+            if (v.isFocus()) {
+                if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
+                v.drawAnnotMarks(cr, l, i, x, y);
+            }
         }
         if (need_render) v.scheduleRender();
     }
@@ -1412,12 +2035,12 @@ pub const Viewer = struct {
 
     /// Popup with the comment of the annotation under the pointer.
     fn drawHover(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64) void {
-        const ref = v.hover orelse return;
+        const ref = v.p.hover orelse return;
         const a = v.annotAt(l, ref) orelse return;
         const ppu = l.lay.ppu;
         const r = l.lay.pageRect(ref.page);
-        const ax = r.x - v.sx + a.rect.x * ppu;
-        const ay = r.y - v.sy + a.rect.y * ppu;
+        const ax = r.x - v.p.sx + a.rect.x * ppu;
+        const ay = r.y - v.p.sy + a.rect.y * ppu;
         const cw = @min(340, w - 24);
         const lay = wrapLayout(cr, a.contents, v.f_ui, cw - 28, 10) orelse return;
         defer c.g_object_unref(lay);
@@ -1427,7 +2050,7 @@ pub const Viewer = struct {
         const ch = @as(f64, @floatFromInt(th)) + 50;
         const cx = std.math.clamp(ax, 12, @max(12, w - cw - 12));
         var cy = ay + a.rect.h * ppu + 8;
-        if (cy + ch > v.vh - 8) cy = ay - ch - 8;
+        if (cy + ch > v.p.vh - 8) cy = ay - ch - 8;
         cy = @max(8, cy);
         cardBg(cr, cx, cy, cw, ch, 10);
         c.cairo_arc(cr, cx + 20, cy + 22, 4.5, 0, 2 * pi);
@@ -1536,10 +2159,10 @@ pub const Viewer = struct {
     }
 
     fn drawScrollbar(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64, vh: f64) void {
-        if (l.lay.total_h <= vh or v.mode == .outline or v.mode == .annots) return;
+        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots))) return;
         const track = vh - 12;
         const th = @max(32, track * vh / l.lay.total_h);
-        const frac = v.sy / v.maxScroll()[1];
+        const frac = v.p.sy / v.maxScroll()[1];
         roundRect(cr, w - 8, 6 + (track - th) * frac, 4, th, 2);
         setColor(cr, theme.fg, 0.16);
         c.cairo_fill(cr);
@@ -1604,7 +2227,7 @@ pub const Viewer = struct {
 
     fn drawOutline(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
         const l = v.doc() orelse return;
-        const entries = l.doc.outline;
+        const entries = l.buf.doc.outline;
         c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
         c.cairo_paint(cr);
 
@@ -1681,7 +2304,11 @@ pub const Viewer = struct {
         .{ ":", "command line" },
         .{ "o", "open a file" },
         .{ "R", "reload" },
-        .{ "q", "quit" },
+        .{ "gt  gT", "next / previous tab" },
+        .{ "^w v  ^w s", "split right / below" },
+        .{ "^w h j k l  ^w w", "move between panes" },
+        .{ "^w q  ^w o", "close pane / keep only this" },
+        .{ "q", "close pane, quit after the last" },
     };
 
     fn drawHelp(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
@@ -1715,7 +2342,7 @@ pub const Viewer = struct {
             _ = drawText(cr, row[0], v.f_mono, x, y, theme.accent, 1, null);
             _ = drawText(cr, row[1], v.f_ui, x + 96, y, theme.fg, 0.85, col_w - 100);
         }
-        const foot = ":w [path]   :open <path>   :page <n>   :zoom <pct>   :fit width|page   :q!";
+        const foot = ":w [path]   :open <path>   :tabnew [path]   :vs|:sp [path]   :zoom <pct>   :qa!";
         _ = drawText(cr, foot, v.f_mono, x0 + 28, y0 + ch - 30, theme.muted, 1, cw - 56);
     }
 
@@ -1732,7 +2359,7 @@ pub const Viewer = struct {
         const l = v.doc();
         if (l != null) {
             const m = v.maxScroll()[1];
-            const frac = if (m > 0) v.sy / m else 1;
+            const frac = if (m > 0) v.p.sy / m else 1;
             setColor(cr, theme.accent, 0.8);
             c.cairo_rectangle(cr, 0, y, w * frac, 1.5);
             c.cairo_fill(cr);
@@ -1768,19 +2395,19 @@ pub const Viewer = struct {
             };
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
         } else if (l) |ld| {
-            const zoom_word: []const u8 = switch (v.zoom_mode) {
+            const zoom_word: []const u8 = switch (v.p.zoom_mode) {
                 .fit_width => "  fit width",
                 .fit_page => "  fit page",
                 .custom => "",
             };
-            const z = std.fmt.bufPrint(&buf, "{d:.0}%{s}", .{ v.zoom_pct, zoom_word }) catch "";
+            const z = std.fmt.bufPrint(&buf, "{d:.0}%{s}", .{ v.p.zoom_pct, zoom_word }) catch "";
             rx -= drawRight(cr, z, v.f_ui, rx, mid, theme.muted) + 18;
             var pbuf: [48]u8 = undefined;
             const p = std.fmt.bufPrint(&pbuf, "{d} / {d}", .{ v.currentPage() + 1, ld.lay.sizes.len }) catch "";
             rx -= drawRight(cr, p, v.f_mono, rx, mid, theme.fg) + 18;
-            if (v.matches.items.len > 0) {
+            if (v.p.matches.items.len > 0) {
                 var mbuf: [48]u8 = undefined;
-                const s = std.fmt.bufPrint(&mbuf, "\u{2315} {d}/{d}", .{ (v.match_idx orelse 0) + 1, v.matches.items.len }) catch "";
+                const s = std.fmt.bufPrint(&mbuf, "\u{2315} {d}/{d}", .{ (v.p.match_idx orelse 0) + 1, v.p.matches.items.len }) catch "";
                 rx -= drawRight(cr, s, v.f_ui, rx, mid, theme.match) + 18;
             }
             if (v.dark) rx -= drawRight(cr, "dark", v.f_ui, rx, mid, theme.accent) + 18;
@@ -1805,8 +2432,8 @@ pub const Viewer = struct {
             const info = std.fmt.bufPrint(&sbuf, "{d} chars  \u{00b7}  p. {d}", .{ n, v.sel.page + 1 }) catch "";
             _ = drawText(cr, info, v.f_ui, pad + pw + 10, mid, theme.muted, 1, null);
         } else if (l) |ld| {
-            const nw = drawText(cr, std.fs.path.basename(ld.doc.path), v.f_bold, pad, mid, theme.fg, 0.9, @max(40, rx - pad - 30));
-            if (ld.dirty) {
+            const nw = drawText(cr, std.fs.path.basename(ld.buf.doc.path), v.f_bold, pad, mid, theme.fg, 0.9, @max(40, rx - pad - 30));
+            if (ld.buf.dirty) {
                 c.cairo_arc(cr, pad + nw + 10, mid, 3.5, 0, 2 * pi);
                 setColor(cr, theme.match, 1);
                 c.cairo_fill(cr);
@@ -1964,10 +2591,14 @@ fn onKey(_: ?*anyopaque, keyval: c.guint, _: c.guint, state: c.GdkModifierType, 
 
 fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
+    // The pane under the pointer scrolls, focused or not.
+    const saved = v.p;
+    v.p = v.paneAt(v.ptr_x, v.ptr_y) orelse v.p;
+    defer v.p = saved;
     const state = c.gtk_event_controller_get_current_event_state(@ptrCast(ctrl));
     const wheel = c.gtk_event_controller_scroll_get_unit(@ptrCast(ctrl)) == c.GDK_SCROLL_UNIT_WHEEL;
     if ((state & c.GDK_CONTROL_MASK) != 0) {
-        v.setZoom(v.zoom_pct * @exp(-dy * @as(f64, if (wheel) 0.1 else 0.01)));
+        v.setZoom(v.p.zoom_pct * @exp(-dy * @as(f64, if (wheel) 0.1 else 0.01)));
     } else if (wheel) {
         v.scrollBy(dx * step_px * 1.25, dy * step_px * 1.25, true);
     } else {
@@ -1978,16 +2609,25 @@ fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) 
 
 fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
-    v.stopTick();
-    v.drag_x = v.sx;
-    v.drag_y = v.sy;
-    v.drag_bx = x;
-    v.drag_by = y;
     v.sel_drag = false;
     v.drag_select = false;
+    v.focus_click = false;
+    v.drag_pane = v.paneAt(x, y);
+    const p = v.drag_pane orelse return;
+    if (p != v.p) {
+        v.focus_click = true;
+        v.setFocus(p);
+    }
+    // Grabbing the page stops any scroll animation where it is.
+    p.tx = p.sx;
+    p.ty = p.sy;
+    v.drag_x = p.sx;
+    v.drag_y = p.sy;
+    v.drag_bx = x - p.x;
+    v.drag_by = y - p.y;
     const button = c.gtk_gesture_single_get_current_button(@ptrCast(gesture));
     if (button != 1 or (v.mode != .normal and v.mode != .visual)) return;
-    const pp = v.pagePoint(x, y) orelse return;
+    const pp = v.pagePoint(v.drag_bx, v.drag_by) orelse return;
     const l = v.doc() orelse return;
     const pt = v.pageText(l, pp.page) orelse return;
     v.drag_page = pp.page;
@@ -1997,13 +2637,14 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
 
 fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
+    if (v.drag_pane != v.p) return;
     if (!v.drag_select) return v.scrollTo(v.drag_x - ox, v.drag_y - oy, false);
     if (!v.sel_drag and ox * ox + oy * oy < 16) return;
     const l = v.doc() orelse return;
     const pt = v.pageText(l, v.drag_page) orelse return;
     const r = l.lay.pageRect(v.drag_page);
-    const px = (v.drag_bx + ox + v.sx - r.x) / l.lay.ppu;
-    const py = (v.drag_by + oy + v.sy - r.y) / l.lay.ppu;
+    const px = (v.drag_bx + ox + v.p.sx - r.x) / l.lay.ppu;
+    const py = (v.drag_by + oy + v.p.sy - r.y) / l.lay.ppu;
     v.sel = .{ .page = v.drag_page, .anchor = v.drag_anchor, .cursor = pt.nearest(px, py) orelse return };
     v.sel_drag = true;
     v.mode = .visual;
@@ -2013,50 +2654,74 @@ fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c)
 fn onRightClick(_: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.mode != .normal and v.mode != .visual) return;
-    const pp = v.pagePoint(x, y) orelse return;
+    const p = v.paneAt(x, y) orelse return;
+    v.setFocus(p);
+    const pp = v.pagePoint(x - p.x, y - p.y) orelse return;
     v.note = .{ .sticky = .{ .page = pp.page, .x = pp.x - 10, .y = pp.y - 10 } };
     v.beginLine(.note);
     v.queueDraw();
 }
 
 fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
-    from(data).updateHover(x, y);
+    const v = from(data);
+    v.ptr_x = x;
+    v.ptr_y = y;
+    const p = v.paneAt(x, y);
+    for (v.panes.items) |q| if (q != p and q.hover != null) {
+        q.hover = null;
+        v.queueDraw();
+    };
+    const target = p orelse {
+        if (v.text_cursor) {
+            v.text_cursor = false;
+            c.gtk_widget_set_cursor_from_name(v.area, null);
+        }
+        return;
+    };
+    const saved = v.p;
+    v.p = target;
+    defer v.p = saved;
+    v.updateHover(x - target.x, y - target.y);
 }
 
 fn onLeave(_: ?*anyopaque, data: c.gpointer) callconv(.c) void {
     const v = from(data);
-    if (v.hover != null) {
-        v.hover = null;
+    v.ptr_x = -1;
+    v.ptr_y = -1;
+    for (v.panes.items) |q| if (q.hover != null) {
+        q.hover = null;
         v.queueDraw();
-    }
+    };
 }
 
 /// Window-manager close: asks once when annotations are unsaved.
 fn onCloseRequest(_: ?*anyopaque, data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
-    if (!v.unsaved()) return 0;
-    const now = c.g_get_monotonic_time();
-    if (now - v.quit_armed <= 3_000_000) return 0;
-    v.quit_armed = now;
-    v.toast("Unsaved annotations \u{2014} :w to save, close again to discard", .{});
-    return 1;
+    for (v.panes.items) |q| q.closing = true;
+    return @intFromBool(!v.confirm(v.wouldLose(), false, "close again"));
 }
 
 fn onClick(_: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.sel_drag) return;
+    if (v.tabs.items.len > 1 and y < tab_h) {
+        if (v.tabAt(x, @floatFromInt(c.gtk_widget_get_width(v.area)))) |i| v.selectTab(i);
+        return;
+    }
+    if (v.focus_click) return;
     if (v.mode == .visual) {
         v.mode = .normal;
         return v.queueDraw();
     }
-    if (v.mode != .normal or y > v.vh) return;
+    const p = v.paneAt(x, y) orelse return;
+    if (v.mode != .normal or p != v.p) return;
     const l = v.doc() orelse return;
-    const dx = x + v.sx;
-    const dy = y + v.sy;
+    const dx = x - p.x + p.sx;
+    const dy = y - p.y + p.sy;
     const i = l.lay.pageAt(dy);
     const r = l.lay.pageRect(i);
     if (dx < r.x or dx > r.x + r.w or dy < r.y or dy > r.y + r.h) return;
-    if (l.doc.linkAt(i, (dx - r.x) / l.lay.ppu, (dy - r.y) / l.lay.ppu)) |t| {
+    if (l.buf.doc.linkAt(i, (dx - r.x) / l.lay.ppu, (dy - r.y) / l.lay.ppu)) |t| {
         defer t.deinit(v.gpa);
         v.follow(t);
     }
@@ -2068,21 +2733,32 @@ fn onTick(_: [*c]c.GtkWidget, clock: ?*c.GdkFrameClock, data: c.gpointer) callco
     const dt: f64 = if (v.last_frame == 0) 1.0 / 60.0 else @min(0.05, @as(f64, @floatFromInt(now - v.last_frame)) / 1e6);
     v.last_frame = now;
     const k = 1 - @exp(-dt * 20);
-    v.sx += (v.tx - v.sx) * k;
-    v.sy += (v.ty - v.sy) * k;
-    v.queueDraw();
-    if (@abs(v.tx - v.sx) < 0.5 and @abs(v.ty - v.sy) < 0.5) {
-        v.sx = v.tx;
-        v.sy = v.ty;
-        v.tick_id = 0;
-        return 0;
+    var busy = false;
+    for (v.panes.items) |q| {
+        if (q.tab != v.tab()) continue;
+        if (@abs(q.tx - q.sx) < 0.5 and @abs(q.ty - q.sy) < 0.5) {
+            q.settle();
+            continue;
+        }
+        q.sx += (q.tx - q.sx) * k;
+        q.sy += (q.ty - q.sy) * k;
+        busy = true;
     }
-    return 1;
+    v.queueDraw();
+    if (busy) return 1;
+    v.tick_id = 0;
+    return 0;
 }
 
 fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
-    if (v.renderOne()) return 1;
+    const saved = v.p;
+    defer v.p = saved;
+    for (v.panes.items) |q| {
+        if (q.tab != v.tab()) continue;
+        v.p = q;
+        if (v.renderOne()) return 1;
+    }
     v.idle_id = 0;
     return 0;
 }

@@ -8,7 +8,9 @@ pub fn main(init: std.process.Init) !void {
 
     const v = try Viewer.create(init.gpa);
     defer v.destroy();
-    if (args.len > 1) _ = v.openPath(args[1].ptr);
+    // The first document fills the initial tab; each other one gets a tab.
+    for (args[1..], 0..) |a, i| _ = if (i == 0) v.openPath(a.ptr) else v.newTab(a.ptr);
+    v.selectTab(0);
     v.present();
     while (v.running) _ = c.g_main_context_iteration(null, 1);
 }

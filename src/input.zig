@@ -57,6 +57,24 @@ pub const Action = enum {
     reload,
     open,
     quit,
+    tab_next,
+    tab_prev,
+    split_rows,
+    split_cols,
+    focus_left,
+    focus_down,
+    focus_up,
+    focus_right,
+    focus_next,
+    focus_prev,
+    close_pane,
+    only_pane,
+    equalize,
+    grow_h,
+    shrink_h,
+    grow_w,
+    shrink_w,
+    pane_to_tab,
 };
 
 pub const Result = struct { action: Action, count: ?u32 = null };
@@ -64,6 +82,8 @@ pub const Result = struct { action: Action, count: ?u32 = null };
 pub const Parser = struct {
     count: ?u32 = null,
     pending_g: bool = false,
+    /// After Ctrl+w: the next key is a window command.
+    pending_w: bool = false,
 
     pub fn reset(self: *Parser) void {
         self.* = .{};
@@ -72,7 +92,22 @@ pub const Parser = struct {
     pub fn feed(self: *Parser, key: Key) Result {
         const count = self.count;
         const was_g = self.pending_g;
+        const was_w = self.pending_w;
         self.reset();
+
+        if (was_w) return .{ .count = count, .action = windowAction(key) };
+        if (key.ctrl and key.char == 'w') {
+            self.pending_w = true;
+            self.count = count;
+            return .{ .action = .pending };
+        }
+        if (key.ctrl and key.special == .page_down) return .{ .count = count, .action = .tab_next };
+        if (key.ctrl and key.special == .page_up) return .{ .count = count, .action = .tab_prev };
+        if (was_g and !key.ctrl and key.special == null) switch (key.char) {
+            't' => return .{ .count = count, .action = .tab_next },
+            'T' => return .{ .count = count, .action = .tab_prev },
+            else => {},
+        };
 
         if (key.special) |s| return .{ .count = count, .action = switch (s) {
             .escape => .cancel,
@@ -153,11 +188,42 @@ pub const Parser = struct {
         } };
     }
 
+    /// The key after Ctrl+w; Ctrl on it is ignored, as in vim.
+    fn windowAction(key: Key) Action {
+        if (key.special) |s| return switch (s) {
+            .left => .focus_left,
+            .down => .focus_down,
+            .up => .focus_up,
+            .right => .focus_right,
+            else => .none,
+        };
+        return switch (key.char) {
+            's', 'S' => .split_rows,
+            'v' => .split_cols,
+            'h' => .focus_left,
+            'j' => .focus_down,
+            'k' => .focus_up,
+            'l' => .focus_right,
+            'w' => .focus_next,
+            'W' => .focus_prev,
+            'q', 'c' => .close_pane,
+            'o' => .only_pane,
+            '=' => .equalize,
+            '+' => .grow_h,
+            '-' => .shrink_h,
+            '>' => .grow_w,
+            '<' => .shrink_w,
+            'T' => .pane_to_tab,
+            else => .none,
+        };
+    }
+
     /// Text describing the pending keys, e.g. "12g".
     pub fn pendingText(self: Parser, buf: []u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
         if (self.count) |n| w.print("{d}", .{n}) catch {};
         if (self.pending_g) w.writeByte('g') catch {};
+        if (self.pending_w) w.writeAll("^W") catch {};
         return w.buffered();
     }
 };
@@ -165,8 +231,20 @@ pub const Parser = struct {
 pub const Command = union(enum) {
     empty,
     unknown,
-    /// `true` discards unsaved annotations.
+    /// Closes the pane (quits after the last one); `true` discards unsaved annotations.
     quit: bool,
+    quit_all: bool,
+    /// Path to open in the new pane; empty shows the same document.
+    split: struct { path: []const u8, cols: bool },
+    close: bool,
+    only: bool,
+    /// Path to open in the new tab; empty opens an empty tab.
+    tab_new: []const u8,
+    tab_close: bool,
+    tab_only: bool,
+    /// 1-based tab number, or null for the next tab.
+    tab_next: ?u32,
+    tab_prev: u32,
     /// Target path; empty means the open document.
     write: []const u8,
     write_quit,
@@ -200,6 +278,24 @@ pub fn parseCommand(line: []const u8) Command {
 
     if (std.fmt.parseInt(u32, name, 10)) |n| return .{ .page = n } else |_| {}
     if (eq(name, &.{ "q", "quit" })) return .{ .quit = force };
+    if (eq(name, &.{ "qa", "qall", "quitall" })) return .{ .quit_all = force };
+    if (eq(name, &.{ "sp", "split" })) return .{ .split = .{ .path = arg, .cols = false } };
+    if (eq(name, &.{ "vs", "vsp", "vsplit" })) return .{ .split = .{ .path = arg, .cols = true } };
+    if (eq(name, &.{ "clo", "close" })) return .{ .close = force };
+    if (eq(name, &.{ "on", "only" })) return .{ .only = force };
+    if (eq(name, &.{ "tabnew", "tabe", "tabedit" })) return .{ .tab_new = arg };
+    if (eq(name, &.{ "tabc", "tabclose" })) return .{ .tab_close = force };
+    if (eq(name, &.{ "tabo", "tabonly" })) return .{ .tab_only = force };
+    if (eq(name, &.{ "tabn", "tabnext" })) {
+        if (arg.len == 0) return .{ .tab_next = null };
+        return .{ .tab_next = std.fmt.parseInt(u32, arg, 10) catch return .unknown };
+    }
+    if (eq(name, &.{ "tabp", "tabprevious", "tabN", "tabNext" })) {
+        if (arg.len == 0) return .{ .tab_prev = 1 };
+        return .{ .tab_prev = std.fmt.parseInt(u32, arg, 10) catch return .unknown };
+    }
+    if (eq(name, &.{ "tabfirst", "tabr", "tabrewind" })) return .{ .tab_next = 1 };
+    if (eq(name, &.{ "tablast", "tabl" })) return .{ .tab_next = std.math.maxInt(u32) };
     if (eq(name, &.{ "w", "write", "save" })) return .{ .write = arg };
     if (eq(name, &.{ "wq", "x" })) return .write_quit;
     if (eq(name, &.{ "o", "open", "e", "edit" })) return if (arg.len > 0) .{ .open = .{ .path = arg, .force = force } } else .{ .reload = force };
@@ -267,6 +363,41 @@ test "pending state" {
     try t.expectEqualStrings("3g", p.pendingText(&buf));
     try t.expectEqual(Action.scroll_down, p.feed(.ch('j')).action);
     try t.expectEqualStrings("", p.pendingText(&buf));
+}
+
+test "tabs and windows" {
+    var p: Parser = .{};
+    try t.expectEqual(Action.tab_next, feedStr(&p, "gt").action);
+    try t.expectEqual(Action.tab_prev, feedStr(&p, "gT").action);
+    const r = feedStr(&p, "3gt");
+    try t.expectEqual(Action.tab_next, r.action);
+    try t.expectEqual(@as(?u32, 3), r.count);
+    try t.expectEqual(Action.pending, p.feed(.ctl('w')).action);
+    var buf: [16]u8 = undefined;
+    try t.expectEqualStrings("^W", p.pendingText(&buf));
+    try t.expectEqual(Action.split_cols, p.feed(.ch('v')).action);
+    _ = p.feed(.ctl('w'));
+    try t.expectEqual(Action.focus_left, p.feed(.ctl('h')).action);
+    _ = p.feed(.ctl('w'));
+    try t.expectEqual(Action.focus_down, p.feed(.sp(.down)).action);
+    _ = p.feed(.ctl('w'));
+    try t.expectEqual(Action.none, p.feed(.ch('z')).action);
+    try t.expectEqual(Action.scroll_down, p.feed(.ch('j')).action);
+    try t.expectEqual(Action.tab_next, p.feed(.{ .special = .page_down, .ctrl = true }).action);
+}
+
+test "tab and window commands" {
+    try t.expectEqual(true, parseCommand("vs").split.cols);
+    try t.expectEqualStrings("/tmp/a.pdf", parseCommand("sp /tmp/a.pdf").split.path);
+    try t.expectEqual(false, parseCommand("split").split.cols);
+    try t.expectEqualStrings("b.pdf", parseCommand("tabnew b.pdf").tab_new);
+    try t.expectEqual(Command{ .tab_next = null }, parseCommand("tabn"));
+    try t.expectEqual(Command{ .tab_next = 2 }, parseCommand("tabn 2"));
+    try t.expectEqual(Command{ .tab_prev = 1 }, parseCommand("tabp"));
+    try t.expectEqual(Command{ .tab_close = true }, parseCommand("tabc!"));
+    try t.expectEqual(Command{ .quit_all = false }, parseCommand("qa"));
+    try t.expectEqual(Command{ .only = false }, parseCommand("only"));
+    try t.expectEqual(Command{ .close = false }, parseCommand("clo"));
 }
 
 test "commands" {
