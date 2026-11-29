@@ -239,8 +239,8 @@ off.
 | `highlight-palette` | 1–9 colors separated by commas: the colors picked by a count (`2m`) or by `1`–`9` in the annotation list | `#ffe066,#b2f2bb,#a5d8ff,#fcc2d7,#ffc078,#d0bfff,#ffa8a8,#ced4da` |
 | `author` | text written as the annotation author | your user name |
 | `recolor` | boolean: start with dark pages | off |
-| `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |
-| `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#d6d6de` |
+| `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#242429` |
+| `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#dcdce2` |
 | `dark-highlight-opacity` | 0–1: how strongly highlights show on dark pages, where they are laid over the recolored page | 0.42 |
 | `zoom` | `width`, `page` or a percentage such as `120%` | `width` |
 | `smooth-scroll` | boolean | on |
@@ -300,7 +300,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/thumbnailer.zig` | `--thumbnail` mode for file managers |
 | `src/ink.zig` | drawing geometry: stroke smoothing, pressure widths, arrows, hit tests |
 | `src/store.zig` | annotation store: JSON format, content hash, file paths |
-| `src/recolor.zig` | dark-mode pixel recolor |
+| `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |
 | `src/theme.zig` | colors, fonts, CSS |
 | `src/c.h` | C headers translated with `addTranslateC` |

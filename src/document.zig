@@ -3,7 +3,6 @@
 const std = @import("std");
 const c = @import("c");
 const layout = @import("layout.zig");
-const recolor = @import("recolor.zig");
 const text_mod = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
@@ -88,10 +87,16 @@ pub const Annot = struct {
     color: ?[3]u8,
     /// Font, size and color of a free-text annotation.
     style: ?TextStyle = null,
+    /// A highlight's rectangles, top-left in points; empty for other kinds.
+    quads: []const layout.Rect = &.{},
+    /// Markup opacity (0..1).
+    opacity: f64 = 1,
+    hidden: bool = false,
 
     pub fn deinit(self: Annot, gpa: std.mem.Allocator) void {
         gpa.free(self.contents);
         gpa.free(self.text);
+        if (self.quads.len > 0) gpa.free(self.quads);
         c.g_object_unref(self.obj);
     }
 };
@@ -421,8 +426,11 @@ pub const Document = struct {
         self.gpa.free(self.title);
     }
 
-    /// Renders page `i` at `scale` device pixels per point. Caller owns the surface.
-    pub fn render(self: *Document, i: usize, scale: f64, dark: bool) ?*c.cairo_surface_t {
+    /// Renders page `i` at `scale` device pixels per point, in its own
+    /// colors. Highlights are left out unless `highlights` is set: the
+    /// viewer draws them over the page itself (see `Annot.quads`). Caller
+    /// owns the surface.
+    pub fn render(self: *Document, i: usize, scale: f64, highlights: bool) ?*c.cairo_surface_t {
         const s = self.sizes[i];
         const w: c_int = @intFromFloat(@max(1, @ceil(s.w * scale)));
         const h: c_int = @intFromFloat(@max(1, @ceil(s.h * scale)));
@@ -436,24 +444,10 @@ pub const Document = struct {
         defer c.cairo_destroy(cr);
         c.cairo_paint(cr);
         c.cairo_scale(cr, scale, scale);
-        // Highlights are drawn here, square-ended, instead of by poppler,
-        // whose highlight appearance has rounded ends. On light pages they
-        // multiply with the page; on dark pages they are laid over the
-        // recolored page, translucent, so they keep their own colors.
+        // Poppler draws highlights with rounded ends; they are drawn
+        // square-ended here or by the viewer instead.
         c.poppler_page_render_full(self.pages[i], cr, 0, render_flags);
-        if (!dark) {
-            self.drawHighlights(i, cr, false);
-            c.cairo_surface_flush(surf);
-            return surf;
-        }
-        c.cairo_surface_flush(surf);
-        const stride: usize = @intCast(c.cairo_image_surface_get_stride(surf));
-        const data = c.cairo_image_surface_get_data(surf);
-        const uw: usize = @intCast(w);
-        const uh: usize = @intCast(h);
-        recolor.apply(data[0 .. stride * uh], stride, uw, uh, settings.recolor_lightcolor, settings.recolor_darkcolor);
-        c.cairo_surface_mark_dirty(surf);
-        self.drawHighlights(i, cr, true);
+        if (highlights) self.drawHighlights(i, cr);
         c.cairo_surface_flush(surf);
         return surf;
     }
@@ -462,16 +456,14 @@ pub const Document = struct {
 
     /// Paints page `i`'s highlight annotations onto `cr` (in points): one
     /// rectangle per quadrilateral, multiplied with the page so text stays
-    /// dark, or on `dark` pages blended over it at
-    /// `dark_highlight_opacity`. Overlapping rectangles of one annotation
-    /// are filled once.
-    fn drawHighlights(self: *Document, i: usize, cr: ?*c.cairo_t, dark: bool) void {
+    /// dark. Overlapping rectangles of one annotation are filled once.
+    fn drawHighlights(self: *Document, i: usize, cr: ?*c.cairo_t) void {
         const h = self.sizes[i].h;
         const mapping = c.poppler_page_get_annot_mapping(self.pages[i]);
         defer c.poppler_page_free_annot_mapping(mapping);
         c.cairo_save(cr);
         defer c.cairo_restore(cr);
-        c.cairo_set_operator(cr, if (dark) c.CAIRO_OPERATOR_OVER else c.CAIRO_OPERATOR_MULTIPLY);
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_MULTIPLY);
         c.cairo_set_fill_rule(cr, c.CAIRO_FILL_RULE_WINDING);
         var node = mapping;
         while (node != null) : (node = node.*.next) {
@@ -496,8 +488,7 @@ pub const Document = struct {
             const pc = c.poppler_annot_get_color(obj);
             const rgb = if (pc != null) fromPopplerColor(pc.*) else settings.highlight_color;
             c.g_free(pc);
-            const own = std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1);
-            const alpha = if (dark) own * settings.dark_highlight_opacity else own;
+            const alpha = std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1);
             c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(rgb[0])) / 255, @as(f64, @floatFromInt(rgb[1])) / 255, @as(f64, @floatFromInt(rgb[2])) / 255, alpha);
             c.cairo_fill(cr);
         }
@@ -636,6 +627,8 @@ pub const Document = struct {
             }
             const style: ?TextStyle = if (kind == .free_text) freeTextStyle(obj) else null;
             if (style) |st| color = st.color;
+            const quads = if (kind == .highlight) try self.quadRects(i, obj) else &.{};
+            errdefer if (quads.len > 0) self.gpa.free(quads);
             try out.append(self.gpa, .{
                 .page = i,
                 .rect = self.flip(i, m.area),
@@ -645,6 +638,9 @@ pub const Document = struct {
                 .text = text,
                 .color = color,
                 .style = style,
+                .quads = quads,
+                .opacity = if (kind.isMarkup()) std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1) else 1,
+                .hidden = c.poppler_annot_get_flags(obj) & c.POPPLER_ANNOT_FLAG_HIDDEN != 0,
             });
         }
         const S = struct {
@@ -654,6 +650,27 @@ pub const Document = struct {
             }
         };
         std.mem.sort(Annot, out.items[start..], {}, S.lessThan);
+    }
+
+    /// The bounding rectangles of a text-markup annotation's
+    /// quadrilaterals, top-left in points.
+    fn quadRects(self: *Document, i: usize, obj: *c.PopplerAnnot) ![]layout.Rect {
+        const h = self.sizes[i].h;
+        const quads = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(obj));
+        if (quads == null) return &.{};
+        defer _ = c.g_array_free(quads, 1);
+        const q: [*]c.PopplerQuadrilateral = @ptrCast(@alignCast(quads.*.data));
+        const out = try self.gpa.alloc(layout.Rect, quads.*.len);
+        for (q[0..quads.*.len], out) |quad, *r| {
+            const xs = [_]f64{ quad.p1.x, quad.p2.x, quad.p3.x, quad.p4.x };
+            const ys = [_]f64{ quad.p1.y, quad.p2.y, quad.p3.y, quad.p4.y };
+            const x1 = @min(@min(xs[0], xs[1]), @min(xs[2], xs[3]));
+            const x2 = @max(@max(xs[0], xs[1]), @max(xs[2], xs[3]));
+            const y1 = h - @max(@max(ys[0], ys[1]), @max(ys[2], ys[3]));
+            const y2 = h - @min(@min(ys[0], ys[1]), @min(ys[2], ys[3]));
+            r.* = .{ .x = x1, .y = y1, .w = x2 - x1, .h = y2 - y1 };
+        }
+        return out;
     }
 
     /// Text covered by the quadrilaterals of a text-markup annotation.

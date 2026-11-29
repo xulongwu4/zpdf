@@ -8,6 +8,7 @@ const input = @import("input.zig");
 const hints = @import("hints.zig");
 const docmod = @import("document.zig");
 const inkgeo = @import("ink.zig");
+const recolor = @import("recolor.zig");
 const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
@@ -50,13 +51,14 @@ const Tool = enum {
 const Stroke = struct { buf: *Buffer, page: usize, core: ?*anyopaque };
 const ZoomMode = enum { fit_width, fit_page, custom };
 
-/// A rendered page. `tex` wraps the same pixels for the GPU; it is made on
-/// first draw and freed with the surface. `outdated` keeps the old pixels on
-/// screen until a re-render (after an annotation change) replaces them.
+/// A rendered page, in its own colors and without highlights: dark mode
+/// and highlights are applied when it is drawn. `tex` wraps the same pixels
+/// for the GPU; it is made on first draw and freed with the surface.
+/// `outdated` keeps the old pixels on screen until a re-render (after an
+/// annotation change) replaces them.
 const Cached = struct {
     surface: *c.cairo_surface_t,
     scale: f64,
-    dark: bool,
     tex: ?*c.GdkTexture = null,
     outdated: bool = false,
 
@@ -522,7 +524,7 @@ pub const Viewer = struct {
                     .text_size => v.text_style.size = st.text_size,
                     .text_color => v.text_style.color = st.text_color,
                     .recolor => v.dark = st.recolor,
-                    .recolor_lightcolor, .recolor_darkcolor, .dark_highlight_opacity => v.dropDarkRenders(),
+                    .recolor_lightcolor, .recolor_darkcolor, .dark_highlight_opacity => v.queueDraw(),
                     .draw_color => v.pen_color = st.draw_color,
                     .draw_width => v.pen_width = st.draw_width,
                     else => {},
@@ -531,19 +533,6 @@ pub const Viewer = struct {
                 v.queueDraw();
             },
         }
-    }
-
-    /// Marks every recolored page and thumbnail for re-rendering.
-    fn dropDarkRenders(v: *Viewer) void {
-        for (v.panes.items) |q| if (q.loaded) |ql| {
-            for (ql.cache) |*slot| if (slot.*) |*e| if (e.dark) {
-                e.outdated = true;
-            };
-            for (ql.buf.thumbs) |*slot| if (slot.*) |*e| if (e.dark) {
-                e.outdated = true;
-            };
-        };
-        v.scheduleRender();
     }
 
     fn showOption(v: *Viewer, o: config.Option) void {
@@ -1308,7 +1297,7 @@ pub const Viewer = struct {
 
     fn stale(v: *Viewer, l: *Loaded, i: usize) bool {
         const e = l.cache[i] orelse return true;
-        return e.outdated or @abs(e.scale - v.renderScale(l, i)) > 1e-6 or e.dark != v.dark;
+        return e.outdated or @abs(e.scale - v.renderScale(l, i)) > 1e-6;
     }
 
     fn scheduleRender(v: *Viewer) void {
@@ -1332,9 +1321,9 @@ pub const Viewer = struct {
         if (pick == null and v.stale(l, lo)) pick = lo;
         if (pick) |p| {
             const scale = v.renderScale(l, p);
-            const surf = l.buf.doc.render(p, scale, v.dark) orelse return false;
+            const surf = l.buf.doc.render(p, scale, false) orelse return false;
             if (l.cache[p]) |old| old.free();
-            l.cache[p] = .{ .surface = surf, .scale = scale, .dark = v.dark };
+            l.cache[p] = .{ .surface = surf, .scale = scale };
             v.queueDraw();
             return true;
         }
@@ -1351,7 +1340,7 @@ pub const Viewer = struct {
 
     fn thumbStale(v: *Viewer, b: *Buffer, i: usize) bool {
         const e = b.thumbs[i] orelse return true;
-        return e.outdated or @abs(e.scale - v.thumbScale(b, i)) > 1e-6 or e.dark != v.dark;
+        return e.outdated or @abs(e.scale - v.thumbScale(b, i)) > 1e-6;
     }
 
     /// Renders one stale thumbnail drawn in the last frame. False when idle.
@@ -1361,9 +1350,9 @@ pub const Viewer = struct {
             if (want.lo >= b.thumbs.len) continue;
             for (want.lo..@min(want.hi, b.thumbs.len - 1) + 1) |i| if (v.thumbStale(b, i)) {
                 const scale = v.thumbScale(b, i);
-                const surf = b.doc.render(i, scale, v.dark) orelse return false;
+                const surf = b.doc.render(i, scale, false) orelse return false;
                 if (b.thumbs[i]) |old| old.free();
-                b.thumbs[i] = .{ .surface = surf, .scale = scale, .dark = v.dark };
+                b.thumbs[i] = .{ .surface = surf, .scale = scale };
                 v.queueDraw();
                 return true;
             };
@@ -2200,12 +2189,7 @@ pub const Viewer = struct {
 
     fn pageAnnots(v: *Viewer, l: *Loaded, i: usize) []docmod.Annot {
         _ = v;
-        if (l.buf.annots[i] == null) {
-            var list: std.ArrayList(docmod.Annot) = .empty;
-            l.buf.doc.annots(i, &list) catch {};
-            l.buf.annots[i] = list;
-        }
-        return l.buf.annots[i].?.items;
+        return bufAnnots(l.buf, i);
     }
 
     fn annotAt(v: *Viewer, l: *Loaded, ref: AnnotRef) ?*docmod.Annot {
@@ -2794,7 +2778,7 @@ pub const Viewer = struct {
 
     /// Part of page `i` rendered at `scale`, starting at pixel (x0, y0).
     fn renderCrop(v: *Viewer, l: *Loaded, i: usize, scale: f64, x0: f64, y0: f64, w: c_int, h: c_int) ?*c.cairo_surface_t {
-        const page = l.buf.doc.render(i, scale, v.dark) orelse return null;
+        const page = l.buf.doc.render(i, scale, false) orelse return null;
         defer c.cairo_surface_destroy(page);
         const out = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, w, h) orelse return null;
         const cr = c.cairo_create(out);
@@ -2802,6 +2786,14 @@ pub const Viewer = struct {
         c.cairo_paint(cr);
         c.cairo_destroy(cr);
         c.cairo_surface_flush(out);
+        // The sprite is drawn over the page outside the GPU recolor.
+        if (v.dark) {
+            const st = &v.cfg.settings;
+            const stride: usize = @intCast(c.cairo_image_surface_get_stride(out));
+            const uh: usize = @intCast(h);
+            recolor.apply(c.cairo_image_surface_get_data(out)[0 .. stride * uh], stride, @intCast(w), uh, st.recolor_lightcolor, st.recolor_darkcolor);
+            c.cairo_surface_mark_dirty(out);
+        }
         return out;
     }
 
@@ -2810,9 +2802,9 @@ pub const Viewer = struct {
     fn renderNow(v: *Viewer, buf: *Buffer, i: usize) void {
         for (v.panes.items) |q| if (q.loaded) |*ql| if (ql.buf == buf) if (ql.cache[i]) |*e| {
             const scale = v.renderScale(ql, i);
-            const surf = buf.doc.render(i, scale, v.dark) orelse continue;
+            const surf = buf.doc.render(i, scale, false) orelse continue;
             e.free();
-            e.* = .{ .surface = surf, .scale = scale, .dark = v.dark };
+            e.* = .{ .surface = surf, .scale = scale };
         };
         v.queueDraw();
     }
@@ -3205,9 +3197,7 @@ pub const Viewer = struct {
                 const f = ppu / e.scale;
                 const tw: f64 = @floatFromInt(c.cairo_image_surface_get_width(e.surface));
                 const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
-                c.gtk_snapshot_push_clip(s, &page);
-                c.gtk_snapshot_append_scaled_texture(s, t, c.GSK_SCALING_FILTER_LINEAR, &rect(x, y, tw * f, th * f));
-                c.gtk_snapshot_pop(s);
+                v.snapPage(s, l.buf, i, t, page, rect(x, y, tw * f, th * f), c.GSK_SCALING_FILTER_LINEAR, ppu);
                 if (v.stale(l, i)) need_render = true;
             } else {
                 if (v.dark) fillRgb8(s, v.cfg.settings.recolor_lightcolor, x, y, r.w, r.h) else fillRgba(s, 1, 1, 1, 1, x, y, r.w, r.h);
@@ -3228,6 +3218,35 @@ pub const Viewer = struct {
             }
         }
         if (need_render) v.scheduleRender();
+    }
+
+    /// Page `i` of `b`, its image `t` drawn at `img` and clipped to `clip`
+    /// (the page; `k` pixels per point), then its highlights. On light pages
+    /// highlights multiply with the page so text stays dark; on dark pages
+    /// the image is recolored on the GPU and highlights are laid over it,
+    /// translucent, in their own colors.
+    fn snapPage(v: *Viewer, s: *c.GtkSnapshot, b: *Buffer, i: usize, t: *c.GdkTexture, clip: c.graphene_rect_t, img: c.graphene_rect_t, filter: c.GskScalingFilter, k: f64) void {
+        const anns = bufAnnots(b, i);
+        const marked = for (anns) |a| {
+            if (isHighlight(a)) break true;
+        } else false;
+        const st = &v.cfg.settings;
+        const x: f64 = clip.origin.x;
+        const y: f64 = clip.origin.y;
+        c.gtk_snapshot_push_clip(s, &clip);
+        defer c.gtk_snapshot_pop(s);
+        if (v.dark) {
+            pushNight(s, st.recolor_lightcolor, st.recolor_darkcolor);
+            c.gtk_snapshot_append_scaled_texture(s, t, filter, &img);
+            popNight(s);
+            if (marked) snapHighlights(s, anns, x, y, k, st.dark_highlight_opacity);
+        } else if (marked) {
+            c.gtk_snapshot_push_blend(s, c.GSK_BLEND_MODE_MULTIPLY);
+            c.gtk_snapshot_append_scaled_texture(s, t, filter, &img);
+            c.gtk_snapshot_pop(s);
+            snapHighlights(s, anns, x, y, k, 1);
+            c.gtk_snapshot_pop(s);
+        } else c.gtk_snapshot_append_scaled_texture(s, t, filter, &img);
     }
 
     /// Whether page `i` has anything drawn over it this frame.
@@ -3666,7 +3685,7 @@ pub const Viewer = struct {
             const e = b.thumbs[i].?;
             const k = r.w / @as(f64, @floatFromInt(c.cairo_image_surface_get_width(e.surface)));
             const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
-            out.add(t, r, th * k);
+            out.add(t, r, th * k, b, i);
         } else {
             c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
             if (v.dark) setRgb8(cr, v.cfg.settings.recolor_lightcolor) else c.cairo_set_source_rgb(cr, 1, 1, 1);
@@ -3698,7 +3717,7 @@ pub const Viewer = struct {
             defer c.cairo_destroy(cr);
             v.drawGrid(cr, w, h, &images);
         }
-        images.snap(s);
+        images.snap(v, s);
     }
 
     fn drawGrid(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64, out: *Images) void {
@@ -3736,7 +3755,7 @@ pub const Viewer = struct {
         }
         c.gtk_snapshot_push_clip(s, &rect(0, top, thumbs.strip_w, h));
         defer c.gtk_snapshot_pop(s);
-        images.snap(s);
+        images.snap(v, s);
     }
 
     fn drawStrip(v: *Viewer, cr: *c.cairo_t, top: f64, h: f64, out: *Images) void {
@@ -4147,24 +4166,81 @@ pub const Viewer = struct {
 /// Thumbnail textures collected while their chrome is drawn in cairo, then
 /// added on top as texture nodes.
 const Images = struct {
-    items: [256]struct { tex: *c.GdkTexture, r: L.Rect, h: f64 } = undefined,
+    items: [256]struct { tex: *c.GdkTexture, r: L.Rect, h: f64, buf: *Buffer, page: usize } = undefined,
     n: usize = 0,
 
-    /// Texture `t` clipped to `r`, drawn `h` tall from r's top.
-    fn add(self: *Images, t: *c.GdkTexture, r: L.Rect, h: f64) void {
+    /// Texture `t` of page `page` clipped to `r`, drawn `h` tall from r's top.
+    fn add(self: *Images, t: *c.GdkTexture, r: L.Rect, h: f64, b: *Buffer, page: usize) void {
         if (self.n == self.items.len) return;
-        self.items[self.n] = .{ .tex = t, .r = r, .h = h };
+        self.items[self.n] = .{ .tex = t, .r = r, .h = h, .buf = b, .page = page };
         self.n += 1;
     }
 
-    fn snap(self: *const Images, s: *c.GtkSnapshot) void {
+    fn snap(self: *const Images, v: *Viewer, s: *c.GtkSnapshot) void {
         for (self.items[0..self.n]) |it| {
-            c.gtk_snapshot_push_clip(s, &rect(it.r.x, it.r.y, it.r.w, it.r.h));
-            c.gtk_snapshot_append_scaled_texture(s, it.tex, c.GSK_SCALING_FILTER_TRILINEAR, &rect(it.r.x, it.r.y, it.r.w, it.h));
-            c.gtk_snapshot_pop(s);
+            const k = it.r.w / it.buf.doc.sizes[it.page].w;
+            v.snapPage(s, it.buf, it.page, it.tex, rect(it.r.x, it.r.y, it.r.w, it.r.h), rect(it.r.x, it.r.y, it.r.w, it.h), c.GSK_SCALING_FILTER_TRILINEAR, k);
         }
     }
 };
+
+/// Page `i`'s annotations, read from poppler on first use.
+fn bufAnnots(b: *Buffer, i: usize) []docmod.Annot {
+    if (b.annots[i] == null) {
+        var list: std.ArrayList(docmod.Annot) = .empty;
+        b.doc.annots(i, &list) catch {};
+        b.annots[i] = list;
+    }
+    return b.annots[i].?.items;
+}
+
+fn isHighlight(a: docmod.Annot) bool {
+    return a.kind == .highlight and !a.hidden and a.quads.len > 0;
+}
+
+/// The highlights in `anns` as rectangles on a page at (x, y), `k` pixels
+/// per point, each annotation at its own opacity times `alpha`.
+fn snapHighlights(s: *c.GtkSnapshot, anns: []const docmod.Annot, x: f64, y: f64, k: f64, alpha: f64) void {
+    for (anns) |a| if (isHighlight(a)) {
+        const rgb = a.color orelse docmod.settings.highlight_color;
+        const col = rgba(@as(f64, @floatFromInt(rgb[0])) / 255, @as(f64, @floatFromInt(rgb[1])) / 255, @as(f64, @floatFromInt(rgb[2])) / 255, 1);
+        // One opacity per annotation, so its overlapping rectangles don't
+        // add up.
+        c.gtk_snapshot_push_opacity(s, a.opacity * alpha);
+        for (a.quads) |q| c.gtk_snapshot_append_color(s, &col, &rect(x + q.x * k, y + q.y * k, q.w * k, q.h * k));
+        c.gtk_snapshot_pop(s);
+    };
+}
+
+// graphene's matrix and vector hold SIMD fields that translate-c cannot put
+// in extern structs, so the color-matrix call is declared here with types of
+// the same size and alignment.
+const GMatrix = extern struct { v: [16]f32 align(16) };
+const GVec4 = extern struct { v: [4]f32 align(16) };
+extern fn graphene_matrix_init_from_float(m: *GMatrix, v: *const [16]f32) *GMatrix;
+extern fn graphene_vec4_init(v: *GVec4, x: f32, y: f32, z: f32, w: f32) *GVec4;
+extern fn gtk_snapshot_push_color_matrix(snap: *c.GtkSnapshot, m: *const GMatrix, offset: *const GVec4) void;
+
+fn pushMatrix(s: *c.GtkSnapshot, cm: recolor.ColorMatrix) void {
+    var m: GMatrix = undefined;
+    _ = graphene_matrix_init_from_float(&m, &cm.m);
+    var o: GVec4 = undefined;
+    _ = graphene_vec4_init(&o, cm.offset[0], cm.offset[1], cm.offset[2], cm.offset[3]);
+    gtk_snapshot_push_color_matrix(s, &m, &o);
+}
+
+/// Draws what follows in dark-mode colors, until `popNight`.
+fn pushNight(s: *c.GtkSnapshot, paper: [3]u8, ink: [3]u8) void {
+    const ms = recolor.matrices(paper, ink);
+    // The node pushed first applies last.
+    pushMatrix(s, ms[1]);
+    pushMatrix(s, ms[0]);
+}
+
+fn popNight(s: *c.GtkSnapshot) void {
+    c.gtk_snapshot_pop(s);
+    c.gtk_snapshot_pop(s);
+}
 
 // ── render node helpers ─────────────────────────────────────────────────
 
