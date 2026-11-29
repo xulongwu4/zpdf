@@ -2706,10 +2706,14 @@ pub const Viewer = struct {
             if (active) {
                 roundRect(cr, x + 2, 5, tw - 4, h - 11, 7);
                 setColor(cr, theme.panel_hi, 1);
-                c.cairo_fill(cr);
-                roundRect(cr, x + 14, h - 4, tw - 28, 2, 1);
+                c.cairo_fill_preserve(cr);
+                // Accent bar along the shade's bottom edge, clipped to its corners.
+                c.cairo_save(cr);
+                c.cairo_clip(cr);
+                c.cairo_rectangle(cr, x + 2, h - 8, tw - 4, 2);
                 setColor(cr, theme.accent, 1);
                 c.cairo_fill(cr);
+                c.cairo_restore(cr);
             }
             var dirty = false;
             var count: usize = 0;
