@@ -3408,13 +3408,20 @@ pub const Viewer = struct {
         _ = drawText(cr, "any key to close", v.f_ui, x0 + cw - 28 - measure(cr, "any key to close", v.f_ui), y0 + 34, theme.muted, 1, null);
 
         const col_w = (cw - 56) / 2;
+        // The key column of each half is as wide as its widest key.
+        var key_w = [2]f64{ 96, 96 };
         for (help_rows, 0..) |row, i| {
+            const k = &key_w[i / half];
+            k.* = @max(k.*, @min(col_w * 0.55, measure(cr, row[0], v.f_mono) + 16));
+        }
+        for (help_rows, 0..) |row, i| {
+            const kw = key_w[i / half];
             const col: f64 = @floatFromInt(i / half);
             const r: f64 = @floatFromInt(i % half);
             const x = x0 + 28 + col * col_w;
             const y = y0 + 76 + r * row_h;
-            _ = drawText(cr, row[0], v.f_mono, x, y, theme.accent, 1, null);
-            _ = drawText(cr, row[1], v.f_ui, x + 96, y, theme.fg, 0.85, col_w - 100);
+            _ = drawText(cr, row[0], v.f_mono, x, y, theme.accent, 1, kw - 12);
+            _ = drawText(cr, row[1], v.f_ui, x + kw, y, theme.fg, 0.85, col_w - kw - 4);
         }
         const foot = ":w [path]   :open <path>   :tabnew [path]   :vs|:sp [path]   :zoom <pct>   :qa!";
         _ = drawText(cr, foot, v.f_mono, x0 + 28, y0 + ch - 30, theme.muted, 1, cw - 56);
