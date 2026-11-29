@@ -167,6 +167,28 @@ pub const PageText = struct {
     }
 
     /// First char of the first line whose bottom edge is below `y`.
+    /// Whether char `i` begins a word: a run of visible chars, first in its line
+    /// or after white space, holding a letter or digit (so dot leaders don't count).
+    pub fn wordStart(self: PageText, i: usize) bool {
+        if (!self.word(i)) return false;
+        const ln = self.lines[self.line_of[i]];
+        if (i != ln.start and self.word(i - 1)) return false;
+        var j = i;
+        while (j < ln.end and self.word(j)) : (j += 1) {
+            const cp = self.chars[j].cp;
+            if (cp >= 0xc0 or std.ascii.isAlphanumeric(@intCast(@min(cp, 127)))) return true;
+        }
+        return false;
+    }
+
+    /// Last char of the run of visible chars that contains `i`, within its line.
+    pub fn runEnd(self: PageText, i: usize) usize {
+        const end = self.lines[self.line_of[i]].end;
+        var j = i;
+        while (j + 1 < end and self.word(j + 1)) j += 1;
+        return j;
+    }
+
     pub fn firstBelow(self: PageText, y: f64) usize {
         for (self.lines) |ln| if (ln.rect.y + ln.rect.h > y) return ln.start;
         return 0;
@@ -271,4 +293,18 @@ test "selection boxes per line" {
     try t.expectEqual(Rect{ .x = 10, .y = 0, .w = 40, .h = 12 }, out.items[0]);
     try t.expectEqual(Rect{ .x = 0, .y = 20, .w = 10, .h = 12 }, out.items[1]);
     try t.expectEqual(@as(usize, 4), p.countWordChars(1, 6));
+}
+
+test "word starts" {
+    var p = try grid(" ab . cd\n  \nef");
+    defer p.deinit(t.allocator);
+    var starts: [16]usize = undefined;
+    var n: usize = 0;
+    for (0..p.chars.len) |i| if (p.wordStart(i)) {
+        starts[n] = i;
+        n += 1;
+    };
+    try t.expectEqualSlices(usize, &.{ 1, 6, 12 }, starts[0..n]);
+    try t.expectEqual(@as(usize, 2), p.runEnd(1));
+    try t.expectEqual(@as(usize, 13), p.runEnd(12));
 }

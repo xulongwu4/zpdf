@@ -2,7 +2,8 @@
 
 const std = @import("std");
 
-pub const alphabet = "asdfghjkl";
+/// Home row first, so small sets get home-row labels.
+pub const alphabet = "asdfghjklqwertyuiopzxcvbnm";
 
 /// Shortest label length that gives every one of `n` links a unique label.
 pub fn labelLen(n: usize) usize {
@@ -24,10 +25,10 @@ pub fn label(index: usize, len: usize, buf: []u8) []const u8 {
 }
 
 test "labels are unique and fixed length" {
-    try std.testing.expectEqual(@as(usize, 1), labelLen(9));
-    try std.testing.expectEqual(@as(usize, 2), labelLen(10));
+    try std.testing.expectEqual(@as(usize, 1), labelLen(26));
+    try std.testing.expectEqual(@as(usize, 2), labelLen(27));
     var a: [4]u8 = undefined;
     var b: [4]u8 = undefined;
     try std.testing.expectEqualStrings("as", label(1, 2, &a));
-    try std.testing.expect(!std.mem.eql(u8, label(9, 2, &a), label(10, 2, &b)));
+    try std.testing.expect(!std.mem.eql(u8, label(26, 2, &a), label(27, 2, &b)));
 }

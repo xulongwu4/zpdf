@@ -25,6 +25,9 @@ const Cached = struct { surface: *c.cairo_surface_t, scale: f64, dark: bool };
 
 /// A text selection on one page: char indices, both ends inclusive.
 const Sel = struct { page: usize = 0, anchor: usize = 0, cursor: usize = 0 };
+/// The first character of a word, labeled by `;`.
+const WordHint = struct { page: usize, idx: usize };
+
 const AnnotRef = struct { page: usize, idx: usize };
 const PagePoint = struct { page: usize, x: f64, y: f64 };
 
@@ -198,6 +201,10 @@ pub const Viewer = struct {
     hint_len: usize = 1,
     hint_buf: [8]u8 = undefined,
     hint_typed: usize = 0,
+    /// Word-start targets of `;` hints; empty while link hints are shown.
+    word_hints: std.ArrayList(WordHint) = .empty,
+    /// The word hints were started from visual mode and move its cursor.
+    hint_visual: bool = false,
 
     sel: Sel = .{},
     vcount: u32 = 0,
@@ -386,6 +393,7 @@ pub const Viewer = struct {
         v.panes.deinit(v.gpa);
         if (v.toast_timer != 0) _ = c.g_source_remove(v.toast_timer);
         v.links.deinit(v.gpa);
+        v.word_hints.deinit(v.gpa);
         v.annot_list.deinit(v.gpa);
         for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono }) |f| c.pango_font_description_free(f);
         v.gpa.destroy(v);
@@ -1170,6 +1178,7 @@ pub const Viewer = struct {
             .outline => v.openOutline(),
             .help => v.mode = .help,
             .hints => v.startHints(),
+            .word_hints => v.startWordHints(false),
             .visual => v.startVisual(),
             .annots => v.openAnnots(),
             .jump_back => v.jumpBack(),
@@ -1464,6 +1473,59 @@ pub const Viewer = struct {
     fn clearLinks(v: *Viewer) void {
         for (v.links.items) |lk| lk.target.deinit(v.gpa);
         v.links.clearRetainingCapacity();
+        v.word_hints.clearRetainingCapacity();
+    }
+
+    /// Labels every visible word. From normal mode a label starts visual mode
+    /// there; from visual mode it moves the cursor (same page only).
+    fn startWordHints(v: *Viewer, from_visual: bool) void {
+        const l = v.doc() orelse return;
+        v.clearLinks();
+        const first = if (from_visual) v.sel.page else l.lay.pageAt(v.p.sy);
+        const last = if (from_visual) v.sel.page else l.lay.pageAt(v.p.sy + v.p.vh);
+        const ppu = l.lay.ppu;
+        for (first..last + 1) |i| {
+            const pt = v.pageText(l, i) orelse continue;
+            const r = l.lay.pageRect(i);
+            for (0..pt.chars.len) |k| {
+                if (!pt.wordStart(k)) continue;
+                const ch = pt.chars[k].rect;
+                const x = r.x + ch.x * ppu - v.p.sx;
+                const y = r.y + ch.y * ppu - v.p.sy;
+                if (y < 0 or y + ch.h * ppu > v.p.vh or x < 0 or x > v.p.vw) continue;
+                v.word_hints.append(v.gpa, .{ .page = i, .idx = k }) catch return;
+            }
+        }
+        if (v.word_hints.items.len == 0) return v.toast("No words on screen", .{});
+        v.hint_visual = from_visual;
+        v.hint_len = hints.labelLen(v.word_hints.items.len);
+        v.hint_typed = 0;
+        v.mode = .hints;
+    }
+
+    /// Number of labels shown by the current hint mode.
+    fn hintCount(v: *Viewer) usize {
+        return if (v.word_hints.items.len > 0) v.word_hints.items.len else v.links.items.len;
+    }
+
+    fn endHints(v: *Viewer) void {
+        v.mode = if (v.word_hints.items.len > 0 and v.hint_visual) .visual else .normal;
+        v.clearLinks();
+    }
+
+    fn pickWord(v: *Viewer, h: WordHint) void {
+        if (v.hint_visual) {
+            // Forward of the anchor, take the whole word.
+            const l = v.doc() orelse return;
+            const pt = v.pageText(l, h.page) orelse return;
+            v.sel.cursor = if (h.idx > v.sel.anchor) pt.runEnd(h.idx) else h.idx;
+        } else {
+            v.sel = .{ .page = h.page, .anchor = h.idx, .cursor = h.idx };
+            v.vcount = 0;
+        }
+        v.clearLinks();
+        v.mode = .visual;
+        v.revealCursor();
     }
 
     fn startHints(v: *Viewer) void {
@@ -1497,8 +1559,7 @@ pub const Viewer = struct {
             if (s == .backspace and v.hint_typed > 0) {
                 v.hint_typed -= 1;
             } else if (s == .escape or s == .backspace) {
-                v.mode = .normal;
-                v.clearLinks();
+                v.endHints();
             }
             return;
         }
@@ -1508,20 +1569,19 @@ pub const Viewer = struct {
         const typed = v.hint_buf[0..v.hint_typed];
         var any = false;
         var buf: [8]u8 = undefined;
-        for (v.links.items, 0..) |lk, i| {
+        for (0..v.hintCount()) |i| {
             const lab = hints.label(i, v.hint_len, &buf);
             if (!std.mem.startsWith(u8, lab, typed)) continue;
             any = true;
-            if (lab.len == typed.len) {
-                v.mode = .normal;
-                v.follow(lk.target);
-                v.clearLinks();
-                return;
-            }
+            if (lab.len != typed.len) continue;
+            if (v.word_hints.items.len > 0) return v.pickWord(v.word_hints.items[i]);
+            v.mode = .normal;
+            v.follow(v.links.items[i].target);
+            v.clearLinks();
+            return;
         }
         if (!any) {
-            v.mode = .normal;
-            v.clearLinks();
+            v.endHints();
             v.toast("No such hint", .{});
         }
     }
@@ -1627,6 +1687,7 @@ pub const Viewer = struct {
                 v.beginLine(.note);
             },
             'y' => v.copySelection(),
+            ';' => v.startWordHints(true),
             'v', 'q' => v.mode = .normal,
             else => {},
         }
@@ -2379,6 +2440,7 @@ pub const Viewer = struct {
         const ppu = l.lay.ppu;
         const sel: ?Sel = switch (v.mode) {
             .visual => v.sel,
+            .hints => if (v.hint_visual and v.word_hints.items.len > 0) v.sel else null,
             .note => if (v.note == .markup) v.note.markup.sel else null,
             else => null,
         };
@@ -2577,6 +2639,7 @@ pub const Viewer = struct {
         const ppu = l.lay.ppu;
         const typed = v.hint_buf[0..v.hint_typed];
         var buf: [8]u8 = undefined;
+        if (v.word_hints.items.len > 0) return v.drawWordHints(cr, l, page, x, y);
         for (v.links.items, 0..) |lk, i| {
             if (lk.page != page) continue;
             const lab = hints.label(i, v.hint_len, &buf);
@@ -2600,6 +2663,33 @@ pub const Viewer = struct {
             c.cairo_fill(cr);
             const dx = drawText(cr, lab[0..typed.len], v.f_mono, bx + 5, by + bh / 2, theme.hint_fg, 0.45, null);
             _ = drawText(cr, lab[typed.len..], v.f_mono, bx + 5 + dx, by + bh / 2, theme.hint_fg, 1, null);
+        }
+    }
+
+    /// Labels over the first character of each word.
+    fn drawWordHints(v: *Viewer, cr: *c.cairo_t, l: *Loaded, page: usize, x: f64, y: f64) void {
+        const ppu = l.lay.ppu;
+        const pt = v.pageText(l, page) orelse return;
+        const typed = v.hint_buf[0..v.hint_typed];
+        var buf: [8]u8 = undefined;
+        for (v.word_hints.items, 0..) |h, i| {
+            if (h.page != page) continue;
+            const lab = hints.label(i, v.hint_len, &buf);
+            if (!std.mem.startsWith(u8, lab, typed)) continue;
+            const ch = pt.chars[h.idx].rect;
+            const tw = measure(cr, lab, v.f_mono);
+            const bw = tw + 6;
+            const bh: f64 = 15;
+            const bx = x + ch.x * ppu - 2;
+            const by = y + (ch.y + ch.h / 2) * ppu - bh / 2;
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+            roundRect(cr, bx, by + 1.5, bw, bh, 5);
+            c.cairo_fill(cr);
+            setColor(cr, theme.hint, 1);
+            roundRect(cr, bx, by, bw, bh, 5);
+            c.cairo_fill(cr);
+            const dx = drawText(cr, lab[0..typed.len], v.f_mono, bx + 3, by + bh / 2, theme.hint_fg, 0.45, null);
+            _ = drawText(cr, lab[typed.len..], v.f_mono, bx + 3 + dx, by + bh / 2, theme.hint_fg, 1, null);
         }
     }
 
@@ -2737,6 +2827,7 @@ pub const Viewer = struct {
         .{ "Tab", "table of contents" },
         .{ "f", "follow a link by hint" },
         .{ "v", "select text (or drag)" },
+        .{ ";", "select from a word by hint" },
         .{ "m  u  s", "highlight / underline / strike" },
         .{ "c  t  T  y", "comment / note / text / copy" },
         .{ "A", "annotations: e edit, m move" },
@@ -2847,7 +2938,7 @@ pub const Viewer = struct {
         if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move) {
             const tip: []const u8 = switch (v.mode) {
                 .outline => "j k move   \u{21b5} open   esc close",
-                .visual => "m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
+                .visual => "; word   m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
                 .annots => "j k select   \u{21b5} go   e edit   m move   d delete   esc back",
                 .move => "h j k l nudge   H J K L faster   \u{21b5} done   esc cancel",
                 else => "type a label   esc cancel",
@@ -2877,7 +2968,8 @@ pub const Viewer = struct {
 
         // Left side: file name, or hint progress.
         if (v.mode == .hints) {
-            const lx = pad + drawText(cr, "follow ", v.f_ui, pad, mid, theme.muted, 1, null);
+            const verb: []const u8 = if (v.word_hints.items.len == 0) "follow " else if (v.hint_visual) "extend to " else "select from ";
+            const lx = pad + drawText(cr, verb, v.f_ui, pad, mid, theme.muted, 1, null);
             _ = drawText(cr, v.hint_buf[0..v.hint_typed], v.f_mono, lx, mid, theme.hint, 1, null);
         } else if (v.mode == .move) {
             const pill = "MOVE";

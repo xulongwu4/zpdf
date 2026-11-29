@@ -35,6 +35,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `F` | fullscreen |
 | `o`, `R` | open a file, reload |
 | `v` | visual mode: select text (or drag with the mouse) |
+| `;` | label every word on screen; typing a label starts visual mode there |
 | `A` | annotation list |
 | right click | add a sticky note at the pointer |
 | shift + right click | add free text at the pointer |
@@ -66,7 +67,9 @@ the pane under the pointer.
 ## Annotations
 
 In visual mode, move the cursor with `h` `j` `k` `l` `w` `b` `e` `0` `$` `gg` `G` (counts work).
-`o` swaps the cursor and the anchor. Then:
+`o` swaps the cursor and the anchor. `;` labels every word on the selection's page;
+typing a label moves the cursor there (to the end of the word when it lies after the anchor). Press `;` in normal mode to start a selection the same way.
+Then:
 
 | Keys | Action |
 |---|---|
@@ -165,7 +168,7 @@ to documents opened afterwards.
 Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-down`, `half-up`,
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
 `zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
-`command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `visual`, `annots`,
+`command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `word-hints`, `visual`, `annots`,
 `jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
 `close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
