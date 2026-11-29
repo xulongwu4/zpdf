@@ -2926,9 +2926,16 @@ pub const Viewer = struct {
         var found: ?AnnotRef = null;
         const pp = v.pagePoint(x, y);
         if (pp) |p| if (v.doc()) |l| {
+            const ppu = l.lay.ppu;
+            const pr = l.lay.pageRect(p.page);
             for (v.pageAnnots(l, p.page), 0..) |a, k| {
                 const r = a.rect;
-                if (a.contents.len > 0 and a.kind != .free_text and p.x >= r.x - 2 and p.x <= r.x + r.w + 2 and p.y >= r.y - 2 and p.y <= r.y + r.h + 2) {
+                const on_badge = hasBadge(a) and blk: {
+                    const b = badgeCenter(a, ppu, pr.w, pr.h);
+                    const half = (badge_w / 2 + 2) * badgeScale(ppu);
+                    break :blk @abs(p.x * ppu - b[0]) <= half and @abs(p.y * ppu - b[1]) <= half;
+                };
+                if (on_badge or (a.contents.len > 0 and a.kind != .free_text and p.x >= r.x - 2 and p.x <= r.x + r.w + 2 and p.y >= r.y - 2 and p.y <= r.y + r.h + 2)) {
                     found = .{ .page = p.page, .idx = k };
                     break;
                 }
@@ -3228,7 +3235,50 @@ pub const Viewer = struct {
         if (v.isFocus() and v.mode != .normal) return true;
         if (v.moving) |m| if (m.buf == l.buf and m.page == i) return true;
         for (v.p.matches.items) |m| if (m.page == i) return true;
+        for (v.pageAnnots(l, i)) |a| if (hasBadge(a)) return true;
         return false;
+    }
+
+    /// Comment badges on the highlights, underlines and strikeouts of page
+    /// `i` that carry a comment (zpdf-only; the PDF is unchanged).
+    fn drawBadges(v: *Viewer, cr: *c.cairo_t, l: *Loaded, i: usize, x: f64, y: f64) void {
+        const ppu = l.lay.ppu;
+        const r = l.lay.pageRect(i);
+        for (v.pageAnnots(l, i)) |a| {
+            if (!hasBadge(a)) continue;
+            const b = badgeCenter(a, ppu, r.w, r.h);
+            // Drawn at its 100%-zoom size around (0, 0), scaled with the page.
+            c.cairo_save(cr);
+            defer c.cairo_restore(cr);
+            c.cairo_translate(cr, x + b[0], y + b[1]);
+            const k = badgeScale(ppu);
+            c.cairo_scale(cr, k, k);
+            const bx: f64 = 0;
+            const by: f64 = 0;
+            const bw = badge_w;
+            const bh = badge_w * 0.78;
+            // Bubble with a tail at the lower left.
+            c.cairo_new_path(cr);
+            roundRect(cr, bx - bw / 2, by - bh / 2 - 1.5, bw, bh, 3.5);
+            c.cairo_move_to(cr, bx - bw / 2 + 3, by + bh / 2 - 2);
+            c.cairo_line_to(cr, bx - bw / 2 + 2, by + bh / 2 + 3.5);
+            c.cairo_line_to(cr, bx - bw / 2 + 8, by + bh / 2 - 2);
+            c.cairo_close_path(cr);
+            setRgb8(cr, a.color orelse docmod.settings.highlight_color);
+            c.cairo_fill_preserve(cr);
+            c.cairo_set_source_rgba(cr, 0.1, 0.1, 0.13, 0.9);
+            c.cairo_set_line_width(cr, 1.2);
+            c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+            c.cairo_stroke(cr);
+            // Two text lines inside.
+            c.cairo_set_line_width(cr, 1.3);
+            c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+            c.cairo_move_to(cr, bx - 3.5, by - 3.5);
+            c.cairo_line_to(cr, bx + 3.5, by - 3.5);
+            c.cairo_move_to(cr, bx - 3.5, by - 0.5);
+            c.cairo_line_to(cr, bx + 1.5, by - 0.5);
+            c.cairo_stroke(cr);
+        }
     }
 
     /// The dragged annotation, search matches, hints and selection marks.
@@ -3263,6 +3313,7 @@ pub const Viewer = struct {
             }
         }
 
+        v.drawBadges(cr, l, i, x, y);
         if (v.isFocus()) {
             if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
             if (v.mode == .draw and v.drawing and v.stroke_page == i) v.drawStroke(cr, l, x, y);
@@ -4169,6 +4220,30 @@ fn onSnapshot(widget: [*c]c.GtkWidget, s: ?*c.GtkSnapshot) callconv(.c) void {
 }
 
 // ── cairo / pango helpers ───────────────────────────────────────────────
+
+/// Width of a comment badge in pixels at 100% zoom; it scales with the page.
+const badge_w: f64 = 14;
+
+/// Scale of comment badges at `ppu` pixels per point.
+fn badgeScale(ppu: f64) f64 {
+    return ppu / L.ppu_100;
+}
+
+fn hasBadge(a: docmod.Annot) bool {
+    return a.kind.isMarkup() and a.contents.len > 0;
+}
+
+/// Where the comment badge of `a` goes, in pixels from the page's top-left:
+/// just outside the top-right corner of the annotation, kept on the page
+/// (`pw`, `ph` are the page size in pixels).
+fn badgeCenter(a: docmod.Annot, ppu: f64, pw: f64, ph: f64) [2]f64 {
+    const k = badgeScale(ppu);
+    const half = (badge_w / 2 + 2) * k;
+    return .{
+        std.math.clamp((a.rect.x + a.rect.w) * ppu + 4 * k, half, @max(half, pw - half)),
+        std.math.clamp(a.rect.y * ppu - 5 * k, half, @max(half, ph - half)),
+    };
+}
 
 /// Pen pressure (0..1) of the gesture's current event, when the device reports it.
 fn pressureOf(gesture: ?*anyopaque) ?f64 {

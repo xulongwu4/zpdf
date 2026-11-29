@@ -121,7 +121,8 @@ Then:
 In the annotation list (`A`): `j` `k` move and preview, Enter jumps, `e` or `c` edits the comment
 (or the text of a text box), `1`–`9` recolor the selection with that palette color, `d` or `x`
 deletes, `m` moves a text box or note, Esc returns to where you were. Hover an annotation to see
-its comment.
+its comment. Highlights, underlines and strikeouts that have a comment show a small speech-bubble
+badge at their top-right corner; it scales with the page when you zoom. zpdf draws the badge on screen only; it is not written into the PDF.
 
 ### Free text
 
