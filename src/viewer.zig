@@ -10,6 +10,7 @@ const docmod = @import("document.zig");
 const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
+const thumbs = @import("thumbs.zig");
 const Document = docmod.Document;
 
 const pi = std.math.pi;
@@ -19,7 +20,7 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move };
+const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move, thumbs };
 const ZoomMode = enum { fit_width, fit_page, custom };
 
 const Cached = struct { surface: *c.cairo_surface_t, scale: f64, dark: bool };
@@ -90,6 +91,10 @@ const Buffer = struct {
     hash: ?[64]u8 = null,
     /// Annotations made in zpdf and kept in the store, not yet in the PDF.
     stored: std.ArrayList(Stored) = .empty,
+    /// Page thumbnails, shared by the grid and the strip.
+    thumbs: []?Cached = &.{},
+    /// Height of a thumbnail box for this document's page shapes.
+    thumb_box_h: f64 = 0,
 
     const Stored = struct { page: usize, obj: *c.PopplerAnnot };
 
@@ -119,6 +124,8 @@ const Buffer = struct {
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         self.clearStored(gpa);
+        for (self.thumbs) |e| if (e) |x| c.cairo_surface_destroy(x.surface);
+        gpa.free(self.thumbs);
         for (self.texts) |*t| if (t.*) |*x| x.deinit(gpa);
         gpa.free(self.texts);
         for (self.annots) |*a| if (a.*) |*list| {
@@ -191,6 +198,8 @@ const Node = struct {
 const Tab = struct { root: *Node, focus: *Pane };
 
 const tab_h: f64 = 34;
+
+const ThumbWant = struct { buf: ?*Buffer = null, lo: usize = 0, hi: usize = 0 };
 /// Space between split panes, in pixels.
 const pane_gap: f64 = 8;
 
@@ -230,6 +239,18 @@ pub const Viewer = struct {
 
     outline_sel: usize = 0,
     outline_top: usize = 0,
+
+    /// Thumbnail grid (`t`): selected page, scroll offset, typed count.
+    thumb_sel: usize = 0,
+    thumb_scroll: f64 = 0,
+    thumb_count: u32 = 0,
+    /// Thumbnail strip (`T`) on the left of the window.
+    strip: bool = false,
+    strip_scroll: f64 = 0,
+    /// The page the strip last scrolled to; it follows the focused pane.
+    strip_page: ?usize = null,
+    /// Thumbnails drawn in the last frame, rendered first when idle.
+    thumb_want: [2]ThumbWant = .{ .{}, .{} },
 
     links: std.ArrayList(docmod.Link) = .empty,
     hint_len: usize = 1,
@@ -486,7 +507,15 @@ pub const Viewer = struct {
             return null;
         };
         @memset(annots, null);
-        b.* = .{ .doc = opened, .texts = texts, .annots = annots };
+        const thumb_cache = v.gpa.alloc(?Cached, n) catch {
+            v.gpa.free(annots);
+            v.gpa.free(texts);
+            v.gpa.destroy(b);
+            opened.deinit();
+            return null;
+        };
+        @memset(thumb_cache, null);
+        b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
         v.loadStore(b);
         return b;
     }
@@ -972,7 +1001,8 @@ pub const Viewer = struct {
         const w: f64 = @floatFromInt(c.gtk_widget_get_width(v.area));
         const h: f64 = @floatFromInt(c.gtk_widget_get_height(v.area));
         const top: f64 = if (v.tabs.items.len > 1) tab_h else 0;
-        layoutNode(v.tab().root, 0, top, w, @max(0, h - bar_h - top));
+        const left: f64 = if (v.strip) thumbs.strip_w else 0;
+        layoutNode(v.tab().root, left, top, @max(0, w - left), @max(0, h - bar_h - top));
     }
 
     fn layoutNode(node: *Node, x: f64, y: f64, w: f64, h: f64) void {
@@ -1191,6 +1221,133 @@ pub const Viewer = struct {
         return false;
     }
 
+    fn thumbScale(v: *Viewer, b: *Buffer, i: usize) f64 {
+        return thumbs.fitScale(b.doc.sizes[i], thumbs.box_w, b.thumb_box_h) * v.device_scale;
+    }
+
+    fn thumbStale(v: *Viewer, b: *Buffer, i: usize) bool {
+        const e = b.thumbs[i] orelse return true;
+        return @abs(e.scale - v.thumbScale(b, i)) > 1e-6 or e.dark != v.dark;
+    }
+
+    /// Renders one stale thumbnail drawn in the last frame. False when idle.
+    fn renderThumb(v: *Viewer) bool {
+        for (v.thumb_want) |want| {
+            const b = want.buf orelse continue;
+            if (want.lo >= b.thumbs.len) continue;
+            for (want.lo..@min(want.hi, b.thumbs.len - 1) + 1) |i| if (v.thumbStale(b, i)) {
+                const scale = v.thumbScale(b, i);
+                const surf = b.doc.render(i, scale, v.dark) orelse return false;
+                if (b.thumbs[i]) |old| c.cairo_surface_destroy(old.surface);
+                b.thumbs[i] = .{ .surface = surf, .scale = scale, .dark = v.dark };
+                v.queueDraw();
+                return true;
+            };
+        }
+        return false;
+    }
+
+    // ── thumbnails ──────────────────────────────────────────────────────
+
+    /// The grid for the focused pane's document.
+    fn thumbGrid(v: *Viewer) ?thumbs.Grid {
+        const l = v.doc() orelse return null;
+        return thumbs.Grid.init(l.lay.sizes.len, v.p.w, l.buf.thumb_box_h);
+    }
+
+    fn openThumbs(v: *Viewer) void {
+        if (v.doc() == null) return v.toast("No document", .{});
+        const g = v.thumbGrid().?;
+        v.thumb_sel = v.currentPage();
+        v.thumb_count = 0;
+        // Open centered on the current page.
+        const y = g.cell(v.thumb_sel)[1] - (v.p.h - g.box_h - thumbs.label_h) / 2;
+        v.thumb_scroll = std.math.clamp(y, 0, @max(0, g.height() - v.p.h));
+        v.mode = .thumbs;
+    }
+
+    fn thumbKey(v: *Viewer, key: input.Key) void {
+        const g = v.thumbGrid() orelse {
+            v.mode = .normal;
+            return;
+        };
+        if (key.special == null and !key.ctrl and key.char >= '0' and key.char <= '9') {
+            v.thumb_count = v.thumb_count *| 10 +| @as(u32, @intCast(key.char - '0'));
+            return;
+        }
+        const count = v.thumb_count;
+        v.thumb_count = 0;
+        const n: usize = @max(1, count);
+        const rows_per_screen: usize = @intFromFloat(@max(1, @floor(v.p.h / g.cellH())));
+        const sel = v.thumb_sel;
+        const dir: ?thumbs.Dir = if (key.special) |sp| switch (sp) {
+            .left => .left,
+            .right => .right,
+            .up => .up,
+            .down => .down,
+            else => null,
+        } else if (key.ctrl) null else switch (key.char) {
+            'h' => .left,
+            'l' => .right,
+            'k' => .up,
+            'j' => .down,
+            else => null,
+        };
+        if (dir) |d| {
+            v.thumb_sel = thumbs.step(sel, g.n, g.cols, d, n);
+        } else if (key.special) |sp| switch (sp) {
+            .escape => v.mode = .normal,
+            .enter => return v.pickThumb(sel),
+            .page_down => v.thumb_sel = thumbs.step(sel, g.n, g.cols, .down, rows_per_screen * n),
+            .page_up => v.thumb_sel = thumbs.step(sel, g.n, g.cols, .up, rows_per_screen * n),
+            .home => v.thumb_sel = 0,
+            .end => v.thumb_sel = g.n - 1,
+            else => {},
+        } else if (key.ctrl) switch (key.char) {
+            'd' => v.thumb_sel = thumbs.step(sel, g.n, g.cols, .down, @max(1, rows_per_screen / 2) * n),
+            'u' => v.thumb_sel = thumbs.step(sel, g.n, g.cols, .up, @max(1, rows_per_screen / 2) * n),
+            'f' => v.thumb_sel = thumbs.step(sel, g.n, g.cols, .down, rows_per_screen * n),
+            'b' => v.thumb_sel = thumbs.step(sel, g.n, g.cols, .up, rows_per_screen * n),
+            'c' => v.mode = .normal,
+            else => {},
+        } else switch (key.char) {
+            ' ', 'o' => return v.pickThumb(sel),
+            'g' => v.thumb_sel = if (count > 0) @min(g.n, count) - 1 else 0,
+            'G' => v.thumb_sel = if (count > 0) @min(g.n, count) - 1 else g.n - 1,
+            'q', 't' => v.mode = .normal,
+            else => {},
+        }
+        v.thumb_scroll = g.reveal(v.thumb_sel, v.thumb_scroll, v.p.h);
+    }
+
+    /// Jumps the focused pane to page `i` and closes the grid.
+    fn pickThumb(v: *Viewer, i: usize) void {
+        v.mode = .normal;
+        if (i != v.currentPage()) v.gotoPage(i, null, true);
+    }
+
+    fn toggleStrip(v: *Viewer) void {
+        v.strip = !v.strip;
+        v.strip_page = null;
+        v.queueDraw();
+    }
+
+    /// The page of the strip cell under canvas point (x, y).
+    fn stripAt(v: *Viewer, x: f64, y: f64) ?usize {
+        if (!v.strip or x >= thumbs.strip_w) return null;
+        const l = v.doc() orelse return null;
+        const top = v.stripTop();
+        const cell = l.buf.thumb_box_h + thumbs.label_h;
+        const cy = y - top + v.strip_scroll - thumbs.strip_pad;
+        if (cy < 0) return null;
+        const i: usize = @intFromFloat(@floor(cy / cell));
+        return if (i < l.lay.sizes.len) i else null;
+    }
+
+    fn stripTop(v: *Viewer) f64 {
+        return if (v.tabs.items.len > 1) tab_h else 0;
+    }
+
     // ── keyboard ────────────────────────────────────────────────────────
 
     fn handleKey(v: *Viewer, keyval: c_uint, state: c_uint) bool {
@@ -1221,6 +1378,7 @@ pub const Viewer = struct {
             .visual => v.visualKey(key),
             .annots => v.annotsKey(key),
             .move => v.moveKey(key),
+            .thumbs => v.thumbKey(key),
             .hints => v.hintKey(key),
             .help => v.mode = .normal,
         }
@@ -1283,6 +1441,8 @@ pub const Viewer = struct {
             .word_hints => v.startWordHints(false),
             .visual => v.startVisual(),
             .annots => v.openAnnots(),
+            .thumbnails => v.openThumbs(),
+            .thumb_strip => v.toggleStrip(),
             .jump_back => v.jumpBack(),
             .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) v.reload(),
             .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
@@ -1870,6 +2030,7 @@ pub const Viewer = struct {
             list.deinit(v.gpa);
         }
         buf.annots[i] = null;
+        if (buf.thumbs[i]) |*e| e.scale = 0;
         for (v.panes.items) |q| if (q.loaded) |ql| if (ql.buf == buf) {
             if (ql.cache[i]) |*e| e.scale = 0;
             q.hover = null;
@@ -2340,6 +2501,8 @@ pub const Viewer = struct {
         setColor(cr, theme.gutter, 1);
         c.cairo_paint(cr);
         if (v.tabs.items.len > 1) v.drawTabs(cr, w);
+        v.thumb_want = .{ .{}, .{} };
+        if (v.strip) v.drawStrip(cr, v.stripTop(), vh - v.stripTop());
         v.drawNode(cr, v.tab().root);
         if (v.mode == .help) {
             c.cairo_save(cr);
@@ -2385,10 +2548,11 @@ pub const Viewer = struct {
             v.drawScrollbar(cr, l, p.w, p.h);
             if (v.mode == .normal or v.mode == .visual) v.drawHover(cr, l, p.w);
         } else v.drawEmpty(cr, p.w, p.h);
-        const panel = focused and (v.mode == .outline or v.mode == .annots);
+        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .thumbs);
         if (focused) switch (v.mode) {
             .outline => v.drawOutline(cr, p.w, p.h),
             .annots => v.drawAnnots(cr, p.w, p.h),
+            .thumbs => v.drawGrid(cr, p.w, p.h),
             else => {},
         };
         if (!v.splitCount()) return;
@@ -2887,6 +3051,118 @@ pub const Viewer = struct {
         return x - x0;
     }
 
+    /// One thumbnail in its box at (x, y): page image, frame and number.
+    fn drawThumb(v: *Viewer, cr: *c.cairo_t, b: *Buffer, i: usize, x: f64, y: f64, selected: bool, current: bool) void {
+        const r = thumbs.pageRect(b.doc.sizes[i], x, y, b.thumb_box_h);
+        // Shadow, then the page or a placeholder until it is rendered.
+        roundRect(cr, r.x - 1, r.y + 1, r.w + 2, r.h + 3, 3);
+        c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+        c.cairo_fill(cr);
+        if (b.thumbs[i]) |e| {
+            c.cairo_save(cr);
+            c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+            c.cairo_clip(cr);
+            c.cairo_translate(cr, r.x, r.y);
+            const sw: f64 = @floatFromInt(c.cairo_image_surface_get_width(e.surface));
+            const k = r.w / sw;
+            c.cairo_scale(cr, k, k);
+            c.cairo_set_source_surface(cr, e.surface, 0, 0);
+            c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_GOOD);
+            c.cairo_paint(cr);
+            c.cairo_restore(cr);
+        } else {
+            c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+            if (v.dark) setRgb8(cr, theme.recolor_dark) else c.cairo_set_source_rgb(cr, 1, 1, 1);
+            c.cairo_fill(cr);
+        }
+        if (selected or current) {
+            roundRect(cr, r.x - 3.5, r.y - 3.5, r.w + 7, r.h + 7, 4);
+            setColor(cr, theme.accent, if (selected) 1 else 0.55);
+            c.cairo_set_line_width(cr, if (selected) 2.5 else 1.5);
+            c.cairo_stroke(cr);
+        }
+        var nbuf: [16]u8 = undefined;
+        const num = std.fmt.bufPrint(&nbuf, "{d}", .{i + 1}) catch "";
+        const nw = measure(cr, num, v.f_mono);
+        const ly = y + b.thumb_box_h + thumbs.label_h / 2 + 2;
+        if (selected) {
+            roundRect(cr, x + (thumbs.box_w - nw) / 2 - 7, ly - 9, nw + 14, 18, 9);
+            setColor(cr, theme.accent, 1);
+            c.cairo_fill(cr);
+        }
+        _ = drawText(cr, num, v.f_mono, x + (thumbs.box_w - nw) / 2, ly, if (selected) theme.canvas else if (current) theme.accent else theme.muted, 1, null);
+    }
+
+    /// The page grid over the focused pane.
+    fn drawGrid(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
+        const l = v.doc() orelse return;
+        const b = l.buf;
+        const g = thumbs.Grid.init(l.lay.sizes.len, w, b.thumb_box_h);
+        v.thumb_scroll = std.math.clamp(v.thumb_scroll, 0, @max(0, g.height() - h));
+        setColor(cr, theme.canvas, 1);
+        c.cairo_paint(cr);
+        const vis = g.visible(v.thumb_scroll, h);
+        const cur = v.currentPage();
+        for (vis[0]..vis[1] + 1) |i| {
+            const o = g.cell(i);
+            v.drawThumb(cr, b, i, o[0], o[1] - v.thumb_scroll, i == v.thumb_sel, i == cur);
+        }
+        // Render a row beyond each edge so short scrolls find pages ready.
+        v.thumb_want[0] = .{ .buf = b, .lo = vis[0] -| g.cols, .hi = @min(g.n - 1, vis[1] + g.cols) };
+        if (v.thumbsMissing(v.thumb_want[0])) v.scheduleRender();
+        if (g.height() > h) {
+            const track = h - 12;
+            const th = @max(32, track * h / g.height());
+            roundRect(cr, w - 8, 6 + (track - th) * v.thumb_scroll / (g.height() - h), 4, th, 2);
+            setColor(cr, theme.fg, 0.16);
+            c.cairo_fill(cr);
+        }
+    }
+
+    /// The strip of thumbnails on the left; it follows the focused pane.
+    fn drawStrip(v: *Viewer, cr: *c.cairo_t, top: f64, h: f64) void {
+        c.cairo_save(cr);
+        defer c.cairo_restore(cr);
+        c.cairo_rectangle(cr, 0, top, thumbs.strip_w, h);
+        c.cairo_clip(cr);
+        setColor(cr, theme.panel, 1);
+        c.cairo_paint(cr);
+        const l = v.doc() orelse return;
+        const b = l.buf;
+        const n = l.lay.sizes.len;
+        const cell = b.thumb_box_h + thumbs.label_h;
+        const total = 2 * thumbs.strip_pad + @as(f64, @floatFromInt(n)) * cell;
+        const cur = v.currentPage();
+        if (v.strip_page != cur) {
+            // Keep the current page in view, with a cell of context around it.
+            v.strip_page = cur;
+            const cy = thumbs.strip_pad + @as(f64, @floatFromInt(cur)) * cell;
+            if (cy - cell / 2 < v.strip_scroll) v.strip_scroll = cy - cell / 2;
+            if (cy + cell * 1.5 > v.strip_scroll + h) v.strip_scroll = cy + cell * 1.5 - h;
+        }
+        v.strip_scroll = std.math.clamp(v.strip_scroll, 0, @max(0, total - h));
+        const first: usize = @intFromFloat(@max(0, @floor((v.strip_scroll - thumbs.strip_pad) / cell)));
+        var i = @min(first, n - 1);
+        var last = i;
+        while (i < n) : (i += 1) {
+            const y = top + thumbs.strip_pad + @as(f64, @floatFromInt(i)) * cell - v.strip_scroll;
+            if (y > top + h) break;
+            v.drawThumb(cr, b, i, thumbs.strip_pad, y, false, i == cur);
+            last = i;
+        }
+        v.thumb_want[1] = .{ .buf = b, .lo = first -| 2, .hi = @min(n - 1, last + 2) };
+        if (v.thumbsMissing(v.thumb_want[1])) v.scheduleRender();
+        setColor(cr, theme.border, 1);
+        c.cairo_rectangle(cr, thumbs.strip_w - 1, top, 1, h);
+        c.cairo_fill(cr);
+    }
+
+    fn thumbsMissing(v: *Viewer, want: ThumbWant) bool {
+        const b = want.buf orelse return false;
+        for (want.lo..want.hi + 1) |i| if (v.thumbStale(b, i)) return true;
+        return false;
+    }
+
     fn drawOutline(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
         const l = v.doc() orelse return;
         const entries = l.buf.doc.outline;
@@ -2952,6 +3228,7 @@ pub const Viewer = struct {
         .{ "n G", "go to page n" },
         .{ "^o  \u{232b}", "jump back" },
         .{ "Tab", "table of contents" },
+        .{ "t  T", "page grid / thumbnail strip" },
         .{ "f", "follow a link by hint" },
         .{ "v", "select text (or drag)" },
         .{ ";", "select from a word by hint" },
@@ -3062,7 +3339,18 @@ pub const Viewer = struct {
         // Right side: built from the right edge leftwards.
         var rx = w - pad;
         var buf: [96]u8 = undefined;
-        if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move) {
+        if (v.mode == .thumbs) if (l) |ld| {
+            const tip = "h j k l move   ↵ open   esc close";
+            rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
+            var pbuf: [48]u8 = undefined;
+            const p = std.fmt.bufPrint(&pbuf, "{d} / {d}", .{ v.thumb_sel + 1, ld.lay.sizes.len }) catch "";
+            rx -= drawRight(cr, p, v.f_mono, rx, mid, theme.accent) + 18;
+            if (v.thumb_count > 0) {
+                var cbuf: [16]u8 = undefined;
+                rx -= drawRight(cr, std.fmt.bufPrint(&cbuf, "{d}", .{v.thumb_count}) catch "", v.f_mono, rx, mid, theme.accent) + 18;
+            }
+        };
+        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move) {
             const tip: []const u8 = switch (v.mode) {
                 .outline => "j k move   \u{21b5} open   esc close",
                 .visual => "; word   m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
@@ -3321,6 +3609,18 @@ fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) 
     defer v.p = saved;
     const state = c.gtk_event_controller_get_current_event_state(@ptrCast(ctrl));
     const wheel = c.gtk_event_controller_scroll_get_unit(@ptrCast(ctrl)) == c.GDK_SCROLL_UNIT_WHEEL;
+    const step_px = if (wheel) dy * v.cfg.settings.scroll_step * 1.25 else dy;
+    if (v.strip and v.ptr_x >= 0 and v.ptr_x < thumbs.strip_w) {
+        v.p = saved;
+        v.strip_scroll += step_px;
+        v.queueDraw();
+        return 1;
+    }
+    if (v.mode == .thumbs and v.p == saved) {
+        v.thumb_scroll += step_px;
+        v.queueDraw();
+        return 1;
+    }
     if ((state & c.GDK_CONTROL_MASK) != 0) {
         v.setZoom(v.p.zoom_pct * @exp(-dy * @as(f64, if (wheel) 0.1 else 0.01)));
     } else if (wheel) {
@@ -3350,6 +3650,10 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
     v.drag_y = p.sy;
     v.drag_bx = x - p.x;
     v.drag_by = y - p.y;
+    if (v.mode == .thumbs) {
+        v.drag_pane = null;
+        return;
+    }
     const button = c.gtk_gesture_single_get_current_button(@ptrCast(gesture));
     if (button != 1 or (v.mode != .normal and v.mode != .visual)) return;
     if (v.mode == .normal and !v.focus_click) {
@@ -3458,7 +3762,19 @@ fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) cal
         if (v.tabAt(x, @floatFromInt(c.gtk_widget_get_width(v.area)))) |i| v.selectTab(i);
         return;
     }
+    if (v.stripAt(x, y)) |i| {
+        if (v.mode == .thumbs) v.mode = .normal;
+        if (v.mode == .normal) v.gotoPage(i, null, true);
+        return;
+    }
     if (v.focus_click) return;
+    if (v.mode == .thumbs) {
+        const p = v.paneAt(x, y) orelse return;
+        if (p != v.p) return;
+        const g = v.thumbGrid() orelse return;
+        if (g.at(x - p.x, y - p.y + v.thumb_scroll)) |i| v.pickThumb(i);
+        return;
+    }
     if (v.mode == .visual) {
         v.mode = .normal;
         return v.queueDraw();
@@ -3510,6 +3826,8 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
         v.p = q;
         if (v.renderOne()) return 1;
     }
+    v.p = saved;
+    if (v.renderThumb()) return 1;
     v.idle_id = 0;
     return 0;
 }

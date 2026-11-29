@@ -27,6 +27,8 @@ zig build test                    # unit tests (these do not need GTK)
 | `gg` `G`, `nG` | first / last page, page n |
 | `^o` or Backspace | jump back |
 | `Tab` | outline (j/k to move, Enter to jump, Esc to close) |
+| `t` | page grid: thumbnails of all pages |
+| `T` | thumbnail strip on the left side |
 | `f` | follow a link by its hint label |
 | `+` `-` `z` | zoom in / out / 100% |
 | `s` `a` | fit width / fit page |
@@ -42,6 +44,23 @@ zig build test                    # unit tests (these do not need GTK)
 | double click | edit a text box or note |
 | `?` | help card |
 | `q` | close the pane; quits after the last one |
+
+## Thumbnails
+
+`t` covers the focused pane with a grid of page thumbnails, centered on the current page.
+
+| Keys | Action |
+|---|---|
+| `h` `j` `k` `l` or arrows | move the selection (counts work) |
+| `^d` `^u`, `^f` `^b`, PageUp/PageDown | move half a screen / a screen |
+| `gg` `G`, `nG` | first / last page, page n |
+| Enter, `o` or click | open the selected page |
+| Esc, `q` or `t` | close the grid |
+
+`T` toggles a thumbnail strip on the left side of the window. It follows the page in the focused
+pane; click a thumbnail to go to that page, and scroll over the strip to scroll it.
+
+Thumbnails show annotations (including unsaved ones) and follow dark mode.
 
 ## Tabs and panes
 
@@ -187,6 +206,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
 `zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `word-hints`, `visual`, `annots`,
+`thumbnails`, `thumb-strip`,
 `jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
 `close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
@@ -222,6 +242,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |
+| `src/thumbs.zig` | thumbnail grid geometry and keyboard movement |
 | `src/store.zig` | annotation store: JSON format, content hash, file paths |
 | `src/recolor.zig` | dark-mode pixel recolor |
 | `src/hints.zig` | link hint labels |
