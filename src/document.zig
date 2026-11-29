@@ -435,7 +435,10 @@ pub const Document = struct {
         c.cairo_set_source_rgb(cr, 1, 1, 1);
         c.cairo_paint(cr);
         c.cairo_scale(cr, scale, scale);
-        c.poppler_page_render(self.pages[i], cr);
+        // Highlights are drawn here, square-ended, instead of by poppler,
+        // whose highlight appearance has rounded ends.
+        c.poppler_page_render_full(self.pages[i], cr, 0, render_flags);
+        self.drawHighlights(i, cr);
         c.cairo_destroy(cr);
         c.cairo_surface_flush(surf);
         if (dark) {
@@ -447,6 +450,48 @@ pub const Document = struct {
             c.cairo_surface_mark_dirty(surf);
         }
         return surf;
+    }
+
+    const render_flags: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_ALL & ~@as(c.PopplerRenderAnnotsFlags, c.POPPLER_RENDER_ANNOTS_HIGHLIGHT);
+
+    /// Paints page `i`'s highlight annotations onto `cr` (in points): one
+    /// rectangle per quadrilateral, multiplied with the page so text stays
+    /// dark. Overlapping rectangles of one annotation are filled once.
+    fn drawHighlights(self: *Document, i: usize, cr: ?*c.cairo_t) void {
+        const h = self.sizes[i].h;
+        const mapping = c.poppler_page_get_annot_mapping(self.pages[i]);
+        defer c.poppler_page_free_annot_mapping(mapping);
+        c.cairo_save(cr);
+        defer c.cairo_restore(cr);
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_MULTIPLY);
+        c.cairo_set_fill_rule(cr, c.CAIRO_FILL_RULE_WINDING);
+        var node = mapping;
+        while (node != null) : (node = node.*.next) {
+            const m: *c.PopplerAnnotMapping = @ptrCast(@alignCast(node.*.data));
+            const obj = m.annot orelse continue;
+            if (c.poppler_annot_get_annot_type(obj) != c.POPPLER_ANNOT_HIGHLIGHT) continue;
+            if (c.poppler_annot_get_flags(obj) & c.POPPLER_ANNOT_FLAG_HIDDEN != 0) continue;
+            const quads = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(obj));
+            if (quads == null) continue;
+            defer _ = c.g_array_free(quads, 1);
+            const q: [*]c.PopplerQuadrilateral = @ptrCast(@alignCast(quads.*.data));
+            c.cairo_new_path(cr);
+            for (q[0..quads.*.len]) |quad| {
+                const xs = [_]f64{ quad.p1.x, quad.p2.x, quad.p3.x, quad.p4.x };
+                const ys = [_]f64{ quad.p1.y, quad.p2.y, quad.p3.y, quad.p4.y };
+                const x1 = @min(@min(xs[0], xs[1]), @min(xs[2], xs[3]));
+                const x2 = @max(@max(xs[0], xs[1]), @max(xs[2], xs[3]));
+                const y1 = h - @max(@max(ys[0], ys[1]), @max(ys[2], ys[3]));
+                const y2 = h - @min(@min(ys[0], ys[1]), @min(ys[2], ys[3]));
+                c.cairo_rectangle(cr, x1, y1, x2 - x1, y2 - y1);
+            }
+            const pc = c.poppler_annot_get_color(obj);
+            const rgb = if (pc != null) fromPopplerColor(pc.*) else settings.highlight_color;
+            c.g_free(pc);
+            const alpha = std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1);
+            c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(rgb[0])) / 255, @as(f64, @floatFromInt(rgb[1])) / 255, @as(f64, @floatFromInt(rgb[2])) / 255, alpha);
+            c.cairo_fill(cr);
+        }
     }
 
     /// Converts a Poppler rectangle (origin bottom-left) to a top-left rect in points.
