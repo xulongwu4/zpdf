@@ -11,6 +11,7 @@ const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const thumbs = @import("thumbs.zig");
+const completion = @import("complete.zig");
 const Document = docmod.Document;
 
 const pi = std.math.pi;
@@ -269,6 +270,14 @@ pub const Viewer = struct {
     cfg: config.Config = .{},
     line: [2048]u8 = undefined,
     line_len: usize = 0,
+    /// Tab completion on the command line: the candidates (owned by
+    /// `comp_arena`), the selected one (null before the first cycle), where
+    /// the completed word starts, and the first candidate shown.
+    comp_arena: std.heap.ArenaAllocator,
+    comp_items: []const []const u8 = &.{},
+    comp_idx: ?usize = null,
+    comp_start: usize = 0,
+    comp_scroll: usize = 0,
 
     query: [256]u8 = undefined,
     query_len: usize = 0,
@@ -367,6 +376,7 @@ pub const Viewer = struct {
 
         v.* = .{
             .gpa = gpa,
+            .comp_arena = .init(gpa),
             .window = win,
             .area = area,
             .title_label = label,
@@ -498,6 +508,7 @@ pub const Viewer = struct {
         v.links.deinit(v.gpa);
         v.word_hints.deinit(v.gpa);
         v.annot_list.deinit(v.gpa);
+        v.comp_arena.deinit();
         for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono }) |f| c.pango_font_description_free(f);
         v.gpa.destroy(v);
     }
@@ -1418,7 +1429,8 @@ pub const Viewer = struct {
         const special: ?input.Special = switch (keyval) {
             c.GDK_KEY_Escape => .escape,
             c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => .enter,
-            c.GDK_KEY_Tab, c.GDK_KEY_ISO_Left_Tab => .tab,
+            c.GDK_KEY_Tab => .tab,
+            c.GDK_KEY_ISO_Left_Tab => if (v.mode == .command) .backtab else .tab,
             c.GDK_KEY_BackSpace => .backspace,
             c.GDK_KEY_Up, c.GDK_KEY_KP_Up => .up,
             c.GDK_KEY_Down, c.GDK_KEY_KP_Down => .down,
@@ -1541,11 +1553,17 @@ pub const Viewer = struct {
     }
 
     fn beginLine(v: *Viewer, m: Mode) void {
+        v.endCompletion();
         v.mode = m;
         v.line_len = 0;
     }
 
     fn lineKey(v: *Viewer, key: input.Key) void {
+        if (key.special) |ks| if (ks == .tab or ks == .backtab) {
+            if (v.mode == .command) v.complete(ks == .tab);
+            return;
+        };
+        v.endCompletion();
         if (key.special) |s| switch (s) {
             .escape => if (v.mode == .note) v.cancelNote() else {
                 v.mode = .normal;
@@ -1594,6 +1612,53 @@ pub const Viewer = struct {
             @memcpy(v.line[v.line_len..][0..len], buf[0..len]);
             v.line_len += len;
         }
+    }
+
+    fn endCompletion(v: *Viewer) void {
+        v.comp_items = &.{};
+        v.comp_idx = null;
+        v.comp_scroll = 0;
+        _ = v.comp_arena.reset(.retain_capacity);
+    }
+
+    /// Tab / Shift+Tab on the command line: completes the last word to the
+    /// longest prefix its candidates share, then cycles through them.
+    fn complete(v: *Viewer, forward: bool) void {
+        const n = v.comp_items.len;
+        if (n > 1) {
+            const i: usize = if (v.comp_idx) |i|
+                (if (forward) (i + 1) % n else (i + n - 1) % n)
+            else if (forward) 0 else n - 1;
+            v.comp_idx = i;
+            return v.setWord(v.comp_items[i]);
+        }
+        v.endCompletion();
+        const ctx = completion.context(v.line[0..v.line_len]);
+        const a = v.comp_arena.allocator();
+        const items: []const []const u8 = switch (ctx.source) {
+            .none => &.{},
+            .list => |list| completion.filter(a, list, ctx.word) catch &.{},
+            .path => listFiles(a, ctx.word) catch &.{},
+        };
+        v.comp_start = ctx.start;
+        if (items.len == 0) return v.toast("No completions", .{});
+        if (items.len == 1) {
+            v.setWord(items[0]);
+            return v.endCompletion();
+        }
+        v.comp_items = items;
+        const common = completion.commonPrefix(items);
+        if (common.len > ctx.word.len) return v.setWord(common);
+        v.comp_idx = 0;
+        v.setWord(items[0]);
+    }
+
+    /// Replaces the word being completed with `word`.
+    fn setWord(v: *Viewer, word: []const u8) void {
+        const n = @min(word.len, v.line.len - v.comp_start);
+        @memcpy(v.line[v.comp_start..][0..n], word[0..n]);
+        v.line_len = v.comp_start + n;
+        v.queueDraw();
     }
 
     fn runCommand(v: *Viewer, text: []const u8) void {
@@ -2590,6 +2655,11 @@ pub const Viewer = struct {
             defer c.cairo_destroy(cr);
             v.drawToast(cr, w, vh);
         }
+        if (v.mode == .command and v.comp_items.len > 1 and vh > bar_h) {
+            const cr = cairoNode(s, 0, vh - bar_h, w, bar_h);
+            defer c.cairo_destroy(cr);
+            v.drawCompletions(cr, w, vh - bar_h);
+        }
     }
 
     fn snapNode(v: *Viewer, s: *c.GtkSnapshot, node: *Node) void {
@@ -3441,6 +3511,49 @@ pub const Viewer = struct {
         _ = drawText(cr, foot, v.f_mono, x0 + 28, y0 + ch - 30, theme.muted, 1, cw - 56);
     }
 
+    /// The completion candidates in a row above the status bar.
+    fn drawCompletions(v: *Viewer, cr: *c.cairo_t, w: f64, y: f64) void {
+        const items = v.comp_items;
+        setColor(cr, theme.panel, 1);
+        c.cairo_rectangle(cr, 0, y, w, bar_h);
+        c.cairo_fill(cr);
+        setColor(cr, theme.border, 1);
+        c.cairo_rectangle(cr, 0, y, w, 1);
+        c.cairo_fill(cr);
+        const mid = y + bar_h / 2 + 0.5;
+        const pad: f64 = 14;
+        const gap: f64 = 18;
+        var cbuf: [32]u8 = undefined;
+        const count = if (v.comp_idx) |i|
+            std.fmt.bufPrint(&cbuf, "{d}/{d}", .{ i + 1, items.len }) catch ""
+        else
+            std.fmt.bufPrint(&cbuf, "{d}", .{items.len}) catch "";
+        const right = w - pad - drawRight(cr, count, v.f_mono, w - pad, mid, theme.muted) - gap;
+
+        // Scroll so the selection fits.
+        const cur = v.comp_idx orelse 0;
+        if (cur < v.comp_scroll) v.comp_scroll = cur;
+        while (v.comp_scroll < cur) : (v.comp_scroll += 1) {
+            var x = pad;
+            for (items[v.comp_scroll .. cur + 1]) |it| x += measure(cr, completionLabel(it), v.f_mono) + gap;
+            if (x - gap <= right) break;
+        }
+        var x = pad;
+        for (items[v.comp_scroll..], v.comp_scroll..) |it, i| {
+            const label = completionLabel(it);
+            const tw = @min(measure(cr, label, v.f_mono), right - pad);
+            if (x + tw > right) break;
+            const selected = v.comp_idx == i;
+            if (selected) {
+                roundRect(cr, x - 6, mid - 10, tw + 12, 20, 6);
+                setColor(cr, theme.panel_hi, 1);
+                c.cairo_fill(cr);
+            }
+            _ = drawText(cr, label, v.f_mono, x, mid, if (selected) theme.accent else theme.fg, if (selected) 1 else 0.75, tw);
+            x += tw + gap;
+        }
+    }
+
     fn drawBar(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
         const y = h - bar_h;
         const mid = y + bar_h / 2 + 0.5;
@@ -3763,6 +3876,44 @@ fn hashFile(path: [*:0]const u8) ?[64]u8 {
 }
 
 /// Expands a leading `~/` and adds the sentinel.
+/// Directories and PDF files whose names complete `word`: `word`'s
+/// directory part plus the name, with a trailing '/' on directories.
+fn listFiles(a: std.mem.Allocator, word: []const u8) ![]const []const u8 {
+    const slash = if (std.mem.lastIndexOfScalar(u8, word, '/')) |i| i + 1 else 0;
+    const dir_part = word[0..slash];
+    const base = word[slash..];
+    var pbuf: [4096]u8 = undefined;
+    const dir = expandPath(if (dir_part.len == 0) "." else dir_part, &pbuf) orelse return &.{};
+    const d = c.g_dir_open(dir.ptr, 0, null) orelse return &.{};
+    defer c.g_dir_close(d);
+    var out: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const name_c = c.g_dir_read_name(d);
+        if (name_c == null) break;
+        const name = std.mem.span(name_c);
+        if (!std.mem.startsWith(u8, name, base)) continue;
+        if (name[0] == '.' and (base.len == 0 or base[0] != '.')) continue;
+        const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
+        const is_dir = c.g_file_test(full.ptr, c.G_FILE_TEST_IS_DIR) != 0;
+        if (!is_dir and !std.ascii.endsWithIgnoreCase(name, ".pdf")) continue;
+        try out.append(a, try std.fmt.allocPrint(a, "{s}{s}{s}", .{ dir_part, name, if (is_dir) "/" else "" }));
+        if (out.items.len >= 1000) break;
+    }
+    std.mem.sort([]const u8, out.items, {}, lessStr);
+    return out.items;
+}
+
+fn lessStr(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+/// What the completion row shows: the last path component.
+fn completionLabel(s: []const u8) []const u8 {
+    const body = if (std.mem.endsWith(u8, s, "/")) s[0 .. s.len - 1] else s;
+    const i = if (std.mem.lastIndexOfScalar(u8, body, '/')) |k| k + 1 else 0;
+    return s[i..];
+}
+
 fn expandPath(p: []const u8, buf: []u8) ?[:0]u8 {
     return (if (std.mem.startsWith(u8, p, "~/"))
         std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ std.mem.span(c.g_get_home_dir()), p[2..] }, 0)

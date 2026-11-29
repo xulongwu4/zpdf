@@ -85,7 +85,7 @@ pub const Option = enum {
         };
     }
 
-    fn isBool(o: Option) bool {
+    pub fn isBool(o: Option) bool {
         return o == .recolor or o == .smooth_scroll or o == .tabs_in_titlebar;
     }
 };
@@ -280,7 +280,7 @@ fn writeColor(w: *std.Io.Writer, rgb: [3]u8) !void {
     try w.print("#{x:0>2}{x:0>2}{x:0>2}", .{ rgb[0], rgb[1], rgb[2] });
 }
 
-fn kebab(comptime s: []const u8) []const u8 {
+pub fn kebab(comptime s: []const u8) []const u8 {
     comptime {
         var out: [s.len]u8 = undefined;
         for (s, 0..) |ch, i| out[i] = if (ch == '_') '-' else ch;
@@ -289,7 +289,7 @@ fn kebab(comptime s: []const u8) []const u8 {
     }
 }
 
-fn optionByName(s: []const u8) ?Option {
+pub fn optionByName(s: []const u8) ?Option {
     inline for (@typeInfo(Option).@"enum".field_names) |name| {
         if (std.mem.eql(u8, s, comptime kebab(name))) return @field(Option, name);
     }

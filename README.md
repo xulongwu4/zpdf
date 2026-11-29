@@ -231,6 +231,8 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 
 ## Commands (`:`)
 
+Press `Tab` on the command line to complete the word before the cursor: command names, `:set` options and their values, `:map` actions, and paths after `:open`, `:tabnew`, `:sp`, `:vs` and `:w` (directories and PDF files). The first `Tab` fills in the part all matches share; further presses cycle through the matches, which are listed above the status bar. `Shift+Tab` cycles backwards.
+
 | Command | Action |
 |---|---|
 | `:42`, `:page 42` | go to page 42 |
@@ -258,6 +260,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |
+| `src/complete.zig` | command-line completion: candidates for commands, options, actions |
 | `src/thumbs.zig` | thumbnail grid geometry and keyboard movement |
 | `src/thumbnailer.zig` | `--thumbnail` mode for file managers |
 | `src/store.zig` | annotation store: JSON format, content hash, file paths |

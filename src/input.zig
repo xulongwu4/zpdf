@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-pub const Special = enum { escape, enter, tab, backspace, up, down, left, right, page_up, page_down, home, end, f1, f11 };
+pub const Special = enum { escape, enter, tab, backtab, backspace, up, down, left, right, page_up, page_down, home, end, f1, f11 };
 
 pub const Key = struct {
     char: u21 = 0,
@@ -135,7 +135,7 @@ pub const Parser = struct {
             .page_up => .screen_up,
             .home => .goto_first,
             .end => .goto_last,
-            .tab => .outline,
+            .tab, .backtab => .outline,
             .backspace => .jump_back,
             .f1 => .help,
             .f11 => .fullscreen,
