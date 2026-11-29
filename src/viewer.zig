@@ -2676,8 +2676,9 @@ pub const Viewer = struct {
         _ = drawText(cr, txt, v.f_ui, bx + 11, by + 11, if (focused) theme.fg else theme.muted, 1, tw);
     }
 
+    /// Tabs share the row equally.
     fn tabWidth(v: *Viewer, w: f64) f64 {
-        return @min(240, (w - 12) / @as(f64, @floatFromInt(v.tabs.items.len)));
+        return (w - 12) / @as(f64, @floatFromInt(v.tabs.items.len));
     }
 
     fn tabAt(v: *Viewer, x: f64, w: f64) ?usize {
@@ -2710,25 +2711,34 @@ pub const Viewer = struct {
                 setColor(cr, theme.accent, 1);
                 c.cairo_fill(cr);
             }
-            var nbuf: [16]u8 = undefined;
-            const num = std.fmt.bufPrint(&nbuf, "{d}", .{i + 1}) catch "";
-            const nx = x + 14 + drawText(cr, num, v.f_mono, x + 14, mid, if (active) theme.accent else theme.muted, 1, null) + 8;
-
             var dirty = false;
             var count: usize = 0;
             for (v.panes.items) |q| if (q.tab == t) {
                 count += 1;
                 if (q.loaded) |l| dirty = dirty or l.buf.dirty;
             };
+            var nbuf: [16]u8 = undefined;
+            const num = std.fmt.bufPrint(&nbuf, "{d}", .{i + 1}) catch "";
             var mbuf: [16]u8 = undefined;
             const more = if (count > 1) std.fmt.bufPrint(&mbuf, "+{d}", .{count - 1}) catch "" else "";
-            const right = x + tw - 14 - (if (dirty) @as(f64, 12) else 0);
-            const mw = if (more.len > 0) measure(cr, more, v.f_mono) + 8 else 0;
             const name = if (t.focus.loaded) |l| std.fs.path.basename(l.buf.doc.path) else "Empty";
-            const name_w = drawText(cr, name, v.f_ui, nx, mid, theme.fg, if (active) 1 else 0.6, @max(10, right - mw - nx));
-            if (more.len > 0) _ = drawText(cr, more, v.f_mono, nx + name_w + 8, mid, theme.muted, 1, null);
+
+            // Number, name, pane count and dirty dot, centered as one group.
+            const num_w = measure(cr, num, v.f_mono) + 8;
+            const more_w = if (more.len > 0) measure(cr, more, v.f_mono) + 8 else 0;
+            const dot_w: f64 = if (dirty) 13 else 0;
+            const name_max = @max(10, tw - 28 - num_w - more_w - dot_w);
+            const name_w = @min(measure(cr, name, v.f_ui), name_max);
+            var gx = x + @max(14, (tw - num_w - name_w - more_w - dot_w) / 2);
+            _ = drawText(cr, num, v.f_mono, gx, mid, if (active) theme.accent else theme.muted, 1, null);
+            gx += num_w;
+            _ = drawText(cr, name, v.f_ui, gx, mid, theme.fg, if (active) 1 else 0.6, name_max);
+            gx += name_w;
+            if (more.len > 0) _ = drawText(cr, more, v.f_mono, gx + 8, mid, theme.muted, 1, null);
+            gx += more_w;
             if (dirty) {
-                c.cairo_arc(cr, x + tw - 18, mid, 3.5, 0, 2 * pi);
+                c.cairo_new_path(cr);
+                c.cairo_arc(cr, gx + 9.5, mid, 3.5, 0, 2 * pi);
                 setColor(cr, theme.match, 1);
                 c.cairo_fill(cr);
             }
