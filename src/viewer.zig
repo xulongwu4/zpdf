@@ -51,12 +51,14 @@ const Stroke = struct { buf: *Buffer, page: usize, core: ?*anyopaque };
 const ZoomMode = enum { fit_width, fit_page, custom };
 
 /// A rendered page. `tex` wraps the same pixels for the GPU; it is made on
-/// first draw and freed with the surface.
+/// first draw and freed with the surface. `outdated` keeps the old pixels on
+/// screen until a re-render (after an annotation change) replaces them.
 const Cached = struct {
     surface: *c.cairo_surface_t,
     scale: f64,
     dark: bool,
     tex: ?*c.GdkTexture = null,
+    outdated: bool = false,
 
     fn free(self: Cached) void {
         if (self.tex) |t| c.g_object_unref(t);
@@ -535,10 +537,10 @@ pub const Viewer = struct {
     fn dropDarkRenders(v: *Viewer) void {
         for (v.panes.items) |q| if (q.loaded) |ql| {
             for (ql.cache) |*slot| if (slot.*) |*e| if (e.dark) {
-                e.scale = 0;
+                e.outdated = true;
             };
             for (ql.buf.thumbs) |*slot| if (slot.*) |*e| if (e.dark) {
-                e.scale = 0;
+                e.outdated = true;
             };
         };
         v.scheduleRender();
@@ -1306,7 +1308,7 @@ pub const Viewer = struct {
 
     fn stale(v: *Viewer, l: *Loaded, i: usize) bool {
         const e = l.cache[i] orelse return true;
-        return @abs(e.scale - v.renderScale(l, i)) > 1e-6 or e.dark != v.dark;
+        return e.outdated or @abs(e.scale - v.renderScale(l, i)) > 1e-6 or e.dark != v.dark;
     }
 
     fn scheduleRender(v: *Viewer) void {
@@ -1349,7 +1351,7 @@ pub const Viewer = struct {
 
     fn thumbStale(v: *Viewer, b: *Buffer, i: usize) bool {
         const e = b.thumbs[i] orelse return true;
-        return @abs(e.scale - v.thumbScale(b, i)) > 1e-6 or e.dark != v.dark;
+        return e.outdated or @abs(e.scale - v.thumbScale(b, i)) > 1e-6 or e.dark != v.dark;
     }
 
     /// Renders one stale thumbnail drawn in the last frame. False when idle.
@@ -2218,9 +2220,9 @@ pub const Viewer = struct {
             list.deinit(v.gpa);
         }
         buf.annots[i] = null;
-        if (buf.thumbs[i]) |*e| e.scale = 0;
+        if (buf.thumbs[i]) |*e| e.outdated = true;
         for (v.panes.items) |q| if (q.loaded) |ql| if (ql.buf == buf) {
-            if (ql.cache[i]) |*e| e.scale = 0;
+            if (ql.cache[i]) |*e| e.outdated = true;
             q.hover = null;
         };
         if (stored) v.saveStore(buf) else buf.dirty = true;
@@ -3381,7 +3383,7 @@ pub const Viewer = struct {
             c.cairo_rectangle(cr, x0 - k, 0, k, h);
             c.cairo_fill(cr);
         }
-        setColor(cr, theme.panel, 0.98);
+        setColor(cr, theme.panel, 1);
         c.cairo_rectangle(cr, x0, 0, pw, h);
         c.cairo_fill(cr);
         setColor(cr, theme.border, 1);
