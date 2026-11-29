@@ -236,7 +236,7 @@ off.
 | `draw-color` | a color: the starting pen color in draw mode | `red` |
 | `draw-width` | 0.5–20 (pt): the starting pen width | 2 |
 | `highlight-color`, `underline-color`, `strikeout-color`, `note-color` | a color | `#ffe066`, `#3d8bfd`, `#e5484d`, yellow |
-| `highlight-palette` | 1–9 colors separated by commas: the colors picked by a count (`2m`) or by `1`–`9` in the annotation list | `#ffe066,#b2f2bb,#a5d8ff,#fcc2d7,#ffc078,#d0bfff,#ff6b6b,#b0b0b8` |
+| `highlight-palette` | 1–9 colors separated by commas: the colors picked by a count (`2m`) or by `1`–`9` in the annotation list | `#ffe066,#b2f2bb,#a5d8ff,#fcc2d7,#ffc078,#d0bfff,#ffa8a8,#ced4da` |
 | `author` | text written as the annotation author | your user name |
 | `recolor` | boolean: start with dark pages | off |
 | `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |
