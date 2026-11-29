@@ -39,13 +39,14 @@ pub const color_names = [_]NamedColor{
 
 /// Markup palette: `2m` in visual mode highlights in color 2.
 pub const palette_max = 9;
+/// The highlight shades of folio's palette, then a red and a gray.
 pub const default_palette = [_][3]u8{
-    .{ 0xff, 0xd8, 0x4d }, // yellow
-    .{ 0x7e, 0xe0, 0x8a }, // green
-    .{ 0x7c, 0xc4, 0xff }, // blue
-    .{ 0xff, 0x8f, 0xc8 }, // pink
-    .{ 0xff, 0xad, 0x5c }, // orange
-    .{ 0xb9, 0xa0, 0xff }, // purple
+    .{ 0xff, 0xe0, 0x66 }, // yellow
+    .{ 0xb2, 0xf2, 0xbb }, // green
+    .{ 0xa5, 0xd8, 0xff }, // blue
+    .{ 0xfc, 0xc2, 0xd7 }, // pink
+    .{ 0xff, 0xc0, 0x78 }, // orange
+    .{ 0xd0, 0xbf, 0xff }, // purple
     .{ 0xff, 0x6b, 0x6b }, // red
     .{ 0xb0, 0xb0, 0xb8 }, // gray
 };
@@ -71,7 +72,7 @@ pub const Settings = struct {
     smooth_scroll: bool = true,
     tabs_in_titlebar: bool = false,
     scroll_step: f64 = 64,
-    highlight_color: [3]u8 = .{ 0xff, 0xd8, 0x4d },
+    highlight_color: [3]u8 = default_palette[0],
     underline_color: [3]u8 = .{ 0x3d, 0x8b, 0xfd },
     strikeout_color: [3]u8 = .{ 0xe5, 0x48, 0x4d },
     note_color: [3]u8 = .{ 0xff, 0xd8, 0x4d },
