@@ -378,6 +378,8 @@ pub const Viewer = struct {
     f_title: ?*c.PangoFontDescription,
     f_hero: ?*c.PangoFontDescription,
     f_mono: ?*c.PangoFontDescription,
+    /// The interface font with equal-width digits, for page numbers.
+    f_num: ?*c.PangoFontDescription,
 
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
         const v = try gpa.create(Viewer);
@@ -427,6 +429,7 @@ pub const Viewer = struct {
             .f_title = c.pango_font_description_from_string(theme.font_title),
             .f_hero = c.pango_font_description_from_string(theme.font_hero),
             .f_mono = c.pango_font_description_from_string(theme.font_mono),
+            .f_num = numFont(),
         };
 
         c.g_object_set_data(@ptrCast(area), "zp-viewer", v);
@@ -557,7 +560,7 @@ pub const Viewer = struct {
         v.stroke.deinit(v.gpa);
         v.strokes.deinit(v.gpa);
         v.comp_arena.deinit();
-        for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono }) |f| c.pango_font_description_free(f);
+        for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono, v.f_num }) |f| c.pango_font_description_free(f);
         v.gpa.destroy(v);
     }
 
@@ -3479,7 +3482,7 @@ pub const Viewer = struct {
         _ = drawText(cr, a.kind.label(), v.f_bold, cx + 32, cy + 22, theme.fg, 1, null);
         var pbuf: [24]u8 = undefined;
         const pg = std.fmt.bufPrint(&pbuf, "p. {d}", .{ref.page + 1}) catch "";
-        _ = drawRight(cr, pg, v.f_mono, cx + cw - 14, cy + 22, theme.muted);
+        _ = drawRight(cr, pg, v.f_num, cx + cw - 14, cy + 22, theme.muted);
         setColor(cr, theme.fg, 0.9);
         c.cairo_move_to(cr, cx + 14, cy + 38);
         c.pango_cairo_show_layout(cr, lay);
@@ -3536,7 +3539,7 @@ pub const Viewer = struct {
             _ = drawText(cr, a.kind.label(), v.f_bold, x0 + 42, ry + 20, theme.fg, if (selected) 1 else 0.85, null);
             var pbuf: [24]u8 = undefined;
             const pg = std.fmt.bufPrint(&pbuf, "p. {d}", .{items[i].page + 1}) catch "";
-            _ = drawRight(cr, pg, v.f_mono, w - 22, ry + 20, if (selected) theme.accent else theme.muted);
+            _ = drawRight(cr, pg, v.f_num, w - 22, ry + 20, if (selected) theme.accent else theme.muted);
             var qbuf: [512]u8 = undefined;
             const body: []const u8, const dim = if (a.contents.len > 0)
                 .{ a.contents, false }
@@ -4489,6 +4492,13 @@ fn wrapLayout(cr: *c.cairo_t, s: []const u8, font: ?*c.PangoFontDescription, w: 
     c.pango_layout_set_ellipsize(lay, c.PANGO_ELLIPSIZE_END);
     c.pango_layout_set_height(lay, -max_lines);
     return lay;
+}
+
+/// `theme.font_ui` with tabular (equal-width) digits.
+fn numFont() ?*c.PangoFontDescription {
+    const f = c.pango_font_description_from_string(theme.font_ui);
+    if (f) |d| c.pango_font_description_set_features(d, "tnum");
+    return f;
 }
 
 fn makeLayout(cr: *c.cairo_t, s: []const u8, font: ?*c.PangoFontDescription, max_w: ?f64) ?*c.PangoLayout {
