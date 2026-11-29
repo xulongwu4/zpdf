@@ -3410,7 +3410,7 @@ pub const Viewer = struct {
     fn drawAnnots(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
         const l = v.doc() orelse return;
         const items = v.annot_list.items;
-        const pw = @min(420, @max(300, w * 0.38));
+        const pw = sidePanelWidth(w, 0.38, 420);
         const x0 = w - pw;
         var k: f64 = 1;
         while (k <= 8) : (k += 1) {
@@ -3729,7 +3729,7 @@ pub const Viewer = struct {
         c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
         c.cairo_paint(cr);
 
-        const pw = @min(460, @max(300, w * 0.42));
+        const pw = sidePanelWidth(w, 0.42, 460);
         setColor(cr, theme.panel, 1);
         c.cairo_rectangle(cr, 0, 0, pw, h);
         c.cairo_fill(cr);
@@ -4220,6 +4220,12 @@ fn pixelDiff(a: *const [4]u8, b: *const [4]u8) u32 {
     var d: u32 = 0;
     for (0..3) |ch| d = @max(d, @as(u32, @abs(@as(i32, a[ch]) - @as(i32, b[ch]))));
     return d;
+}
+
+/// Width of a side panel over a pane `w` wide: `frac` of the pane, at most
+/// `max`, and at least 220 px (or the whole pane when it is narrower).
+fn sidePanelWidth(w: f64, frac: f64, max: f64) f64 {
+    return @min(max, @max(@min(220, w), w * frac));
 }
 
 /// Card background: shadow, fill and hairline border.
