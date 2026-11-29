@@ -3265,9 +3265,16 @@ pub const Viewer = struct {
             c.cairo_line_to(cr, bx - bw / 2 + 2, by + bh / 2 + 3.5);
             c.cairo_line_to(cr, bx - bw / 2 + 8, by + bh / 2 - 2);
             c.cairo_close_path(cr);
-            setRgb8(cr, a.color orelse docmod.settings.highlight_color);
+            // On dark pages, match the highlight: its color blended over the
+            // paper as `Document.render` does, and lines in the ink color.
+            const st = &v.cfg.settings;
+            const col = a.color orelse docmod.settings.highlight_color;
+            setRgb8(cr, if (v.dark) blendRgb(col, st.recolor_lightcolor, st.dark_highlight_opacity) else col);
             c.cairo_fill_preserve(cr);
-            c.cairo_set_source_rgba(cr, 0.1, 0.1, 0.13, 0.9);
+            if (v.dark) {
+                const ink = st.recolor_darkcolor;
+                c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(ink[0])) / 255, @as(f64, @floatFromInt(ink[1])) / 255, @as(f64, @floatFromInt(ink[2])) / 255, 0.9);
+            } else c.cairo_set_source_rgba(cr, 0.1, 0.1, 0.13, 0.9);
             c.cairo_set_line_width(cr, 1.6);
             c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
             c.cairo_stroke(cr);
@@ -4254,6 +4261,16 @@ fn pressureOf(gesture: ?*anyopaque) ?f64 {
     var p: f64 = 0;
     if (c.gdk_event_get_axis(ev, @intCast(c.GDK_AXIS_PRESSURE), &p) == 0) return null;
     return p;
+}
+
+/// `top` blended over `bottom` at opacity `alpha`.
+fn blendRgb(top: [3]u8, bottom: [3]u8, alpha: f64) [3]u8 {
+    var out: [3]u8 = undefined;
+    for (top, bottom, &out) |t, u, *o| {
+        const f = @as(f64, @floatFromInt(t)) * alpha + @as(f64, @floatFromInt(u)) * (1 - alpha);
+        o.* = @intFromFloat(@round(std.math.clamp(f, 0, 255)));
+    }
+    return out;
 }
 
 /// A light tint of `rgb` for shape fills.
