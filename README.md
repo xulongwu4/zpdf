@@ -209,6 +209,9 @@ set text-size 14
 set text-color blue
 set highlight-color #a6e3a1
 set author "Jane Doe"
+# Interface fonts (default: follow the system).
+set ui-font Inter
+set mono-font JetBrains Mono
 # Start with dark pages: light text on a dark paper.
 set recolor
 set recolor-lightcolor #1e1e2e
@@ -238,6 +241,8 @@ off.
 | `highlight-color`, `underline-color`, `strikeout-color`, `note-color` | a color | `#ffe066`, `#3d8bfd`, `#e5484d`, yellow |
 | `highlight-palette` | 1–9 colors separated by commas: the colors picked by a count (`2m`) or by `1`–`9` in the annotation list | `#ffe066,#b2f2bb,#a5d8ff,#fcc2d7,#ffc078,#d0bfff,#ffa8a8,#ced4da` |
 | `author` | text written as the annotation author | your user name |
+| `ui-font` | a font family for the status bar, tabs, sidebars, help and title bar, or `system` | `system` (the desktop's interface font) |
+| `mono-font` | a font family for keys, hints, numbers and the command line, or `system` | `system` (fontconfig's `monospace`) |
 | `recolor` | boolean: start with dark pages | off |
 | `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |
 | `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#d6d6de` |

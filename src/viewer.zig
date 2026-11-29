@@ -380,6 +380,8 @@ pub const Viewer = struct {
     f_mono: ?*c.PangoFontDescription,
     /// The interface font with equal-width digits, for page numbers.
     f_num: ?*c.PangoFontDescription,
+    /// Styles the title bar with the `ui-font` option.
+    font_css: ?*c.GtkCssProvider,
 
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
         const v = try gpa.create(Viewer);
@@ -424,13 +426,15 @@ pub const Viewer = struct {
             .area = area,
             .title_label = label,
             .tab_area = tab_area,
-            .f_ui = uiFont(c.PANGO_WEIGHT_NORMAL, theme.size_ui),
-            .f_bold = uiFont(c.PANGO_WEIGHT_SEMIBOLD, theme.size_ui),
-            .f_title = uiFont(c.PANGO_WEIGHT_SEMIBOLD, theme.size_title),
-            .f_hero = uiFont(c.PANGO_WEIGHT_LIGHT, theme.size_hero),
-            .f_mono = c.pango_font_description_from_string(theme.font_mono),
-            .f_num = numFont(),
+            .font_css = c.gtk_css_provider_new(),
+            .f_ui = null,
+            .f_bold = null,
+            .f_title = null,
+            .f_hero = null,
+            .f_mono = null,
+            .f_num = null,
         };
+        c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(v.font_css), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 
         c.g_object_set_data(@ptrCast(area), "zp-viewer", v);
         c.gtk_drawing_area_set_draw_func(@ptrCast(tab_area), &onDrawTabs, v, null);
@@ -508,6 +512,36 @@ pub const Viewer = struct {
         v.text_style = .{ .font = st.text_font, .size = st.text_size, .color = st.text_color };
         v.pen_color = st.draw_color;
         v.pen_width = st.draw_width;
+        v.makeFonts();
+    }
+
+    /// (Re)creates the interface fonts from the `ui-font` and `mono-font`
+    /// options, or the system fonts when those are empty.
+    fn makeFonts(v: *Viewer) void {
+        v.freeFonts();
+        const st = &v.cfg.settings;
+        const ui = st.uiFont();
+        v.f_ui = uiFont(ui, c.PANGO_WEIGHT_NORMAL, theme.size_ui);
+        v.f_bold = uiFont(ui, c.PANGO_WEIGHT_SEMIBOLD, theme.size_ui);
+        v.f_title = uiFont(ui, c.PANGO_WEIGHT_SEMIBOLD, theme.size_title);
+        v.f_hero = uiFont(ui, c.PANGO_WEIGHT_LIGHT, theme.size_hero);
+        v.f_num = uiFont(ui, c.PANGO_WEIGHT_NORMAL, theme.size_ui);
+        if (v.f_num) |d| c.pango_font_description_set_features(d, "tnum");
+        v.f_mono = c.pango_font_description_from_string(theme.font_mono);
+        if (v.f_mono) |d| if (st.monoFont().len > 0) setFamily(d, st.monoFont());
+        var buf: [256]u8 = undefined;
+        const css = if (ui.len > 0)
+            std.fmt.bufPrintSentinel(&buf, ".zp-title {{ font-family: \"{s}\"; }}", .{ui}, 0) catch ""
+        else
+            "";
+        c.gtk_css_provider_load_from_string(v.font_css, css.ptr);
+    }
+
+    fn freeFonts(v: *Viewer) void {
+        for ([_]*?*c.PangoFontDescription{ &v.f_ui, &v.f_bold, &v.f_title, &v.f_hero, &v.f_mono, &v.f_num }) |f| {
+            if (f.*) |d| c.pango_font_description_free(d);
+            f.* = null;
+        }
     }
 
     /// `:set`, `:map` and `:unmap` typed at the command line.
@@ -530,6 +564,7 @@ pub const Viewer = struct {
                     .recolor_lightcolor, .recolor_darkcolor, .dark_highlight_opacity => v.queueDraw(),
                     .draw_color => v.pen_color = st.draw_color,
                     .draw_width => v.pen_width = st.draw_width,
+                    .ui_font, .mono_font => v.makeFonts(),
                     else => {},
                 }
                 v.showOption(o);
@@ -560,7 +595,8 @@ pub const Viewer = struct {
         v.stroke.deinit(v.gpa);
         v.strokes.deinit(v.gpa);
         v.comp_arena.deinit();
-        for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono, v.f_num }) |f| c.pango_font_description_free(f);
+        v.freeFonts();
+        c.g_object_unref(v.font_css);
         v.gpa.destroy(v);
     }
 
@@ -1692,6 +1728,7 @@ pub const Viewer = struct {
             .none => &.{},
             .list => |list| completion.filter(a, list, ctx.word) catch &.{},
             .path => listFiles(a, ctx.word) catch &.{},
+            .font => |f| listFonts(a, ctx.word, f.mono) catch &.{},
         };
         v.comp_start = ctx.start;
         if (items.len == 0) return v.toast("No completions", .{});
@@ -4466,6 +4503,29 @@ fn listFiles(a: std.mem.Allocator, word: []const u8) ![]const []const u8 {
     return out.items;
 }
 
+/// `system` and the installed font families (only monospace ones when
+/// `mono`) that start with `word`, ignoring case.
+fn listFonts(a: std.mem.Allocator, word: []const u8, mono: bool) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (std.ascii.startsWithIgnoreCase("system", word)) try out.append(a, "system");
+    const map = c.pango_cairo_font_map_get_default() orelse return out.items;
+    var fams: [*c]?*c.PangoFontFamily = null;
+    var n: c_int = 0;
+    c.pango_font_map_list_families(map, @ptrCast(&fams), &n);
+    defer c.g_free(@ptrCast(fams));
+    var names: std.ArrayList([]const u8) = .empty;
+    for (0..@intCast(n)) |i| {
+        const fam = fams[i] orelse continue;
+        if (mono and c.pango_font_family_is_monospace(fam) == 0) continue;
+        const name = std.mem.span(c.pango_font_family_get_name(fam) orelse continue);
+        if (!std.ascii.startsWithIgnoreCase(name, word)) continue;
+        try names.append(a, try a.dupe(u8, name));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessStr);
+    for (names.items, 0..) |name, i| if (i == 0 or !std.mem.eql(u8, name, names.items[i - 1])) try out.append(a, name);
+    return out.items;
+}
+
 fn lessStr(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.lessThan(u8, x, y);
 }
@@ -4494,11 +4554,25 @@ fn wrapLayout(cr: *c.cairo_t, s: []const u8, font: ?*c.PangoFontDescription, w: 
     return lay;
 }
 
-/// The desktop's interface font family at `weight` and `size` points.
-/// GTK's gtk-font-name follows the desktop setting (GNOME's font-name);
-/// without one, fontconfig's sans-serif is used.
-fn uiFont(weight: c.PangoWeight, size: f64) ?*c.PangoFontDescription {
+/// Sets `d`'s family to `family` (not NUL-terminated).
+fn setFamily(d: *c.PangoFontDescription, family: []const u8) void {
+    var buf: [129]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{family}, 0) catch return;
+    c.pango_font_description_set_family(d, z.ptr);
+}
+
+/// The interface font at `weight` and `size` points: `family`, or when
+/// it is empty the desktop's interface font. GTK's gtk-font-name follows
+/// the desktop setting (GNOME's font-name); without one, fontconfig's
+/// sans-serif is used.
+fn uiFont(family_opt: []const u8, weight: c.PangoWeight, size: f64) ?*c.PangoFontDescription {
     const d = c.pango_font_description_new() orelse return null;
+    c.pango_font_description_set_weight(d, weight);
+    c.pango_font_description_set_size(d, @intFromFloat(size * c.PANGO_SCALE));
+    if (family_opt.len > 0) {
+        setFamily(d, family_opt);
+        return d;
+    }
     var name: [*c]u8 = null;
     if (c.gtk_settings_get_default()) |st| c.g_object_get(@ptrCast(st), "gtk-font-name", &name, @as(?*anyopaque, null));
     defer c.g_free(name);
@@ -4506,16 +4580,7 @@ fn uiFont(weight: c.PangoWeight, size: f64) ?*c.PangoFontDescription {
     defer if (sys) |f| c.pango_font_description_free(f);
     const family: [*c]const u8 = if (sys) |f| (c.pango_font_description_get_family(f) orelse "sans-serif") else "sans-serif";
     c.pango_font_description_set_family(d, family);
-    c.pango_font_description_set_weight(d, weight);
-    c.pango_font_description_set_size(d, @intFromFloat(size * c.PANGO_SCALE));
     return d;
-}
-
-/// The interface font with tabular (equal-width) digits.
-fn numFont() ?*c.PangoFontDescription {
-    const f = uiFont(c.PANGO_WEIGHT_NORMAL, theme.size_ui);
-    if (f) |d| c.pango_font_description_set_features(d, "tnum");
-    return f;
 }
 
 fn makeLayout(cr: *c.cairo_t, s: []const u8, font: ?*c.PangoFontDescription, max_w: ?f64) ?*c.PangoLayout {

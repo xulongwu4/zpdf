@@ -89,6 +89,11 @@ pub const Settings = struct {
     draw_width: f64 = 2,
     author_buf: [128]u8 = undefined,
     author_len: usize = 0,
+    /// Interface and monospace font families; empty follows the system.
+    ui_font_buf: [128]u8 = undefined,
+    ui_font_len: usize = 0,
+    mono_font_buf: [128]u8 = undefined,
+    mono_font_len: usize = 0,
 
     pub fn palette(s: *const Settings) []const [3]u8 {
         return s.palette_buf[0..s.palette_len];
@@ -97,6 +102,14 @@ pub const Settings = struct {
     /// Empty means the account's name.
     pub fn author(s: *const Settings) []const u8 {
         return s.author_buf[0..s.author_len];
+    }
+
+    pub fn uiFont(s: *const Settings) []const u8 {
+        return s.ui_font_buf[0..s.ui_font_len];
+    }
+
+    pub fn monoFont(s: *const Settings) []const u8 {
+        return s.mono_font_buf[0..s.mono_font_len];
     }
 };
 
@@ -121,6 +134,8 @@ pub const Option = enum {
     draw_color,
     draw_width,
     author,
+    ui_font,
+    mono_font,
 
     pub fn name(o: Option) []const u8 {
         return switch (o) {
@@ -280,6 +295,15 @@ pub const Config = struct {
                 @memcpy(st.author_buf[0..name.len], name);
                 st.author_len = name.len;
             },
+            .ui_font, .mono_font => {
+                var name = unquote(value);
+                if (std.mem.eql(u8, name, "system")) name = "";
+                if (std.mem.indexOfAny(u8, name, "\"\\;{}") != null) return .{ .err = "Invalid font name" };
+                const buf, const len = if (o == .ui_font) .{ &st.ui_font_buf, &st.ui_font_len } else .{ &st.mono_font_buf, &st.mono_font_len };
+                if (name.len > buf.len) return .{ .err = "Name too long" };
+                @memcpy(buf[0..name.len], name);
+                len.* = name.len;
+            },
             .recolor, .smooth_scroll, .tabs_in_titlebar => unreachable,
         }
         return .{ .set = o };
@@ -321,6 +345,8 @@ pub const Config = struct {
             .recolor_darkcolor => writeColor(w, st.recolor_darkcolor),
             .draw_color => writeColor(w, st.draw_color),
             .author => w.writeAll(st.author()),
+            .ui_font => w.writeAll(if (st.ui_font_len == 0) "system" else st.uiFont()),
+            .mono_font => w.writeAll(if (st.mono_font_len == 0) "system" else st.monoFont()),
         };
     }
 };
@@ -513,6 +539,26 @@ test "set options" {
     try t.expectEqual(Zoom.page, cfg.settings.zoom);
     _ = cfg.apply("set author \"Ada Lovelace\"");
     try t.expectEqualStrings("Ada Lovelace", cfg.settings.author());
+}
+
+test "interface fonts" {
+    var cfg: Config = .{};
+    try t.expectEqualStrings("", cfg.settings.uiFont());
+    try t.expectEqual(Effect{ .set = .ui_font }, cfg.apply("set ui-font Inter"));
+    try t.expectEqualStrings("Inter", cfg.settings.uiFont());
+    _ = cfg.apply("set mono-font \"JetBrains Mono\"");
+    try t.expectEqualStrings("JetBrains Mono", cfg.settings.monoFont());
+    _ = cfg.apply("set mono-font JetBrains Mono");
+    try t.expectEqualStrings("JetBrains Mono", cfg.settings.monoFont());
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    cfg.format(.ui_font, &w);
+    try t.expectEqualStrings("ui-font=Inter", w.buffered());
+    _ = cfg.apply("set ui-font system");
+    try t.expectEqualStrings("", cfg.settings.uiFont());
+    _ = cfg.apply("set mono-font \"\"");
+    try t.expectEqualStrings("", cfg.settings.monoFont());
+    try t.expect(cfg.apply("set ui-font a;b") == .err);
 }
 
 test "highlight palette" {

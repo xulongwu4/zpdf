@@ -84,6 +84,9 @@ pub const Source = union(enum) {
     list: []const []const u8,
     /// A file name; the caller lists the directory.
     path,
+    /// A font family; the caller lists the installed ones (only monospace
+    /// families when `mono`).
+    font: struct { mono: bool },
 };
 
 pub const Context = struct {
@@ -106,6 +109,16 @@ pub fn context(line: []const u8) Context {
     if (eq(cmd, &path_commands)) {
         const start = lead + sp + (body[sp..].len - std.mem.trimStart(u8, body[sp..], " \t").len);
         return .{ .start = start, .word = line[start..], .source = .path };
+    }
+
+    // A font family may hold blanks too: it is everything after the option.
+    if (eq(cmd, &set_commands)) {
+        const rest = std.mem.trimStart(u8, body[sp..], " \t");
+        if (std.mem.indexOfAny(u8, rest, " \t")) |e| if (config.optionByName(rest[0..e])) |o| if (o == .ui_font or o == .mono_font) {
+            const after = rest[e..];
+            const start = line.len - after.len + (after.len - std.mem.trimStart(u8, after, " \t").len);
+            return .{ .start = start, .word = line[start..], .source = .{ .font = .{ .mono = o == .mono_font } } };
+        };
     }
 
     const start = if (std.mem.lastIndexOfAny(u8, line, " \t")) |i| i + 1 else 0;
@@ -185,6 +198,12 @@ test "set, map and fit arguments" {
     try t.expect(context("map ").source == .none);
     try t.expect(context("set zoom width x").source == .none);
     try t.expect(context("set author ").source == .none);
+    const f = context("set ui-font Jet Br");
+    try t.expectEqual(@as(usize, 12), f.start);
+    try t.expectEqualStrings("Jet Br", f.word);
+    try t.expect(!f.source.font.mono);
+    try t.expect(context("set  mono-font  ").source.font.mono);
+    try t.expectEqual(@as(usize, 16), context("set  mono-font  ").start);
     try t.expect(context("page 3").source == .none);
     try t.expect(!eq("none", action_names) and !eq("pending", action_names));
 }
