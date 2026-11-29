@@ -1,9 +1,11 @@
 const std = @import("std");
 const c = @import("c");
 const Viewer = @import("viewer.zig").Viewer;
+const thumbnailer = @import("thumbnailer.zig");
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--thumbnail")) return thumbnailer.run(init.gpa, args[2..]);
     c.gtk_init();
 
     const v = try Viewer.create(init.gpa);
@@ -13,4 +15,5 @@ pub fn main(init: std.process.Init) !void {
     v.selectTab(0);
     v.present();
     while (v.running) _ = c.g_main_context_iteration(null, 1);
+    return 0;
 }

@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=zpdf
+Exec=zpdf --thumbnail %s %i %o
+MimeType=application/pdf;application/x-pdf;

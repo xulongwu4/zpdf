@@ -62,6 +62,21 @@ pane; click a thumbnail to go to that page, and scroll over the strip to scroll 
 
 Thumbnails show annotations (including unsaved ones) and follow dark mode.
 
+### File manager thumbnails
+
+`zpdf --thumbnail SIZE INPUT OUTPUT` writes a PNG of the first page whose longer side is SIZE
+pixels. It needs no display. `zig build` also installs `share/thumbnailers/zpdf.thumbnailer`, which
+tells file managers that follow the freedesktop thumbnailer spec (Nautilus, Nemo, Thunar with
+tumbler) to use it for PDFs. To use it, install zpdf so that `zpdf` is on `PATH`:
+
+```sh
+zig build -Doptimize=ReleaseSafe --prefix ~/.local
+```
+
+File managers cache thumbnails, so PDFs that already have one keep the old thumbnail until the
+cache in `~/.cache/thumbnails` is cleared. These thumbnails show only annotations saved in the
+PDF, not ones in the zpdf store.
+
 ## Tabs and panes
 
 Each tab holds a layout of panes, split vertically or horizontally and nested in any
@@ -243,6 +258,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |
 | `src/thumbs.zig` | thumbnail grid geometry and keyboard movement |
+| `src/thumbnailer.zig` | `--thumbnail` mode for file managers |
 | `src/store.zig` | annotation store: JSON format, content hash, file paths |
 | `src/recolor.zig` | dark-mode pixel recolor |
 | `src/hints.zig` | link hint labels |
