@@ -7,6 +7,7 @@ const recolor = @import("recolor.zig");
 const text_mod = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
+const inkgeo = @import("ink.zig");
 
 const default_settings: config.Settings = .{};
 /// User settings (colors, author, free-text fonts); the viewer points this
@@ -70,6 +71,9 @@ pub const AnnotKind = enum {
 
 /// Markup kinds the viewer can create.
 pub const MarkupKind = enum { highlight, underline, strikeout };
+
+/// Closed shapes the viewer can draw.
+pub const ShapeKind = enum { rect, ellipse };
 
 /// A user-visible annotation on a page. `rect` is in top-left page points.
 pub const Annot = struct {
@@ -225,6 +229,60 @@ pub fn textBox(st: TextStyle, text: []const u8) layout.Size {
 
 fn toPopplerColor(rgb: [3]u8) c.PopplerColor {
     return .{ .red = @as(u16, rgb[0]) * 257, .green = @as(u16, rgb[1]) * 257, .blue = @as(u16, rgb[2]) * 257 };
+}
+
+/// A poppler ink path from `pts` in PDF points. Poppler takes the points.
+fn newPath(pts: []const [2]f64) ?*c.PopplerPath {
+    const n = @max(pts.len, 1);
+    const raw: [*]c.PopplerPoint = @ptrCast(@alignCast(c.g_malloc_n(n, @sizeOf(c.PopplerPoint)) orelse return null));
+    for (pts, 0..) |p, k| raw[k] = .{ .x = p[0], .y = p[1] };
+    return c.poppler_path_new_from_array(raw, pts.len);
+}
+
+/// The ink list of `obj` in PDF points, allocated in `a`.
+fn inkList(a: std.mem.Allocator, obj: *c.PopplerAnnot) ![]const []const [2]f64 {
+    var n: usize = 0;
+    const list = c.poppler_annot_ink_get_ink_list(@ptrCast(obj), &n);
+    if (list == null) return &.{};
+    defer {
+        for (list[0..n]) |p| c.poppler_path_free(p);
+        c.g_free(@ptrCast(list));
+    }
+    const out = try a.alloc([]const [2]f64, n);
+    for (list[0..n], out) |path, *o| {
+        var k: usize = 0;
+        const pts = c.poppler_path_get_points(path, &k);
+        const dst = try a.alloc([2]f64, k);
+        for (dst, 0..) |*d, j| d.* = .{ pts[j].x, pts[j].y };
+        o.* = dst;
+    }
+    return out;
+}
+
+fn borderWidth(obj: *c.PopplerAnnot) f64 {
+    var w: f64 = 1;
+    if (c.poppler_annot_get_border_width(obj, &w) == 0) return 1;
+    return w;
+}
+
+fn interiorColor(obj: *c.PopplerAnnot) ?[3]u8 {
+    const pc = switch (c.poppler_annot_get_annot_type(obj)) {
+        c.POPPLER_ANNOT_SQUARE => c.poppler_annot_square_get_interior_color(@ptrCast(obj)),
+        c.POPPLER_ANNOT_CIRCLE => c.poppler_annot_circle_get_interior_color(@ptrCast(obj)),
+        else => return null,
+    };
+    if (pc == null) return null;
+    defer c.g_free(pc);
+    return fromPopplerColor(pc.*);
+}
+
+fn setInterior(obj: *c.PopplerAnnot, rgb: [3]u8) void {
+    var pc = toPopplerColor(rgb);
+    switch (c.poppler_annot_get_annot_type(obj)) {
+        c.POPPLER_ANNOT_SQUARE => c.poppler_annot_square_set_interior_color(@ptrCast(obj), &pc),
+        c.POPPLER_ANNOT_CIRCLE => c.poppler_annot_circle_set_interior_color(@ptrCast(obj), &pc),
+        else => {},
+    }
 }
 
 fn fromPopplerColor(pc: c.PopplerColor) [3]u8 {
@@ -690,6 +748,98 @@ pub const Document = struct {
         return obj;
     }
 
+    /// Adds an ink annotation: `paths` in top-left points, stroked at
+    /// `width`. The caller owns the returned reference.
+    pub fn addInk(self: *Document, i: usize, paths: []const []const [2]f64, width: f64, color: [3]u8) !*c.PopplerAnnot {
+        if (paths.len == 0) return error.EmptyStroke;
+        const h = self.sizes[i].h;
+        var flipped: std.ArrayList([]const [2]f64) = .empty;
+        defer {
+            for (flipped.items) |p| self.gpa.free(p);
+            flipped.deinit(self.gpa);
+        }
+        for (paths) |path| {
+            const out = try self.gpa.alloc([2]f64, path.len);
+            for (path, out) |p, *o| o.* = .{ p[0], h - p[1] };
+            try flipped.append(self.gpa, out);
+        }
+        const obj = try self.newInk(i, flipped.items, width);
+        var pc = toPopplerColor(color);
+        c.poppler_annot_set_color(obj, &pc);
+        setAuthor(obj);
+        return obj;
+    }
+
+    /// An ink annotation on page `i` from `paths` in PDF points, added to the page.
+    fn newInk(self: *Document, i: usize, paths: []const []const [2]f64, width: f64) !*c.PopplerAnnot {
+        var b = [4]f64{ std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+        for (paths) |path| for (path) |p| {
+            b = .{ @min(b[0], p[0]), @min(b[1], p[1]), @max(b[2], p[0]), @max(b[3], p[1]) };
+        };
+        const m = width / 2 + 1;
+        var area: c.PopplerRectangle = .{ .x1 = b[0] - m, .y1 = b[1] - m, .x2 = b[2] + m, .y2 = b[3] + m };
+        const obj: *c.PopplerAnnot = c.poppler_annot_ink_new(self.doc, &area) orelse return error.AnnotFailed;
+        errdefer c.g_object_unref(obj);
+        c.poppler_annot_set_border_width(obj, width);
+        // Poppler only accepts the ink list once the annotation is on a page.
+        c.poppler_page_add_annot(self.pages[i], obj);
+        const list = try self.gpa.alloc(?*c.PopplerPath, paths.len);
+        defer self.gpa.free(list);
+        var made: usize = 0;
+        defer for (list[0..made]) |p| c.poppler_path_free(p);
+        for (paths) |path| {
+            list[made] = newPath(path) orelse return error.OutOfMemory;
+            made += 1;
+        }
+        c.poppler_annot_ink_set_ink_list(@ptrCast(obj), @ptrCast(list.ptr), made);
+        return obj;
+    }
+
+    /// Adds a rectangle or ellipse inside `r` (top-left points) whose outline
+    /// is `width` wide; `fill` sets the interior. The caller owns the reference.
+    pub fn addShape(self: *Document, i: usize, kind: ShapeKind, r: layout.Rect, width: f64, color: [3]u8, fill: ?[3]u8) !*c.PopplerAnnot {
+        const h = self.sizes[i].h;
+        var area: c.PopplerRectangle = .{ .x1 = r.x, .y1 = h - (r.y + r.h), .x2 = r.x + r.w, .y2 = h - r.y };
+        const obj: *c.PopplerAnnot = switch (kind) {
+            .rect => c.poppler_annot_square_new(self.doc, &area),
+            .ellipse => c.poppler_annot_circle_new(self.doc, &area),
+        } orelse return error.AnnotFailed;
+        c.poppler_annot_set_border_width(obj, width);
+        if (fill) |f| setInterior(obj, f);
+        var pc = toPopplerColor(color);
+        c.poppler_annot_set_color(obj, &pc);
+        setAuthor(obj);
+        c.poppler_page_add_annot(self.pages[i], obj);
+        return obj;
+    }
+
+    /// Whether the circle at `q` (top-left points) with radius `r` touches
+    /// the ink or shape `obj` on page `i`.
+    pub fn hitsDrawing(self: *Document, i: usize, obj: *c.PopplerAnnot, q: [2]f64, r: f64) bool {
+        const h = self.sizes[i].h;
+        const w = borderWidth(obj);
+        const ty = c.poppler_annot_get_annot_type(obj);
+        if (ty == c.POPPLER_ANNOT_INK) {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const paths = inkList(arena.allocator(), obj) catch return false;
+            return inkgeo.hitPaths(paths, w, .{ q[0], h - q[1] }, r);
+        }
+        var pr: c.PopplerRectangle = undefined;
+        c.poppler_annot_get_rectangle(obj, &pr);
+        const x1 = @min(pr.x1, pr.x2) + w / 2;
+        const y1 = @min(pr.y1, pr.y2) + w / 2;
+        const bw = @max(0, @abs(pr.x2 - pr.x1) - w);
+        const bh = @max(0, @abs(pr.y2 - pr.y1) - w);
+        const pq: [2]f64 = .{ q[0], h - q[1] };
+        const filled = interiorColor(obj) != null;
+        return switch (ty) {
+            c.POPPLER_ANNOT_SQUARE => inkgeo.hitRect(x1, y1, bw, bh, w, filled, pq, r),
+            c.POPPLER_ANNOT_CIRCLE => inkgeo.hitEllipse(x1, y1, bw, bh, w, filled, pq, r),
+            else => false,
+        };
+    }
+
     /// PDF rectangle of the box with top-left (x, y) and size `sz`, kept on page `i`.
     fn boxArea(self: *Document, i: usize, x: f64, y: f64, sz: layout.Size) c.PopplerRectangle {
         const s = self.sizes[i];
@@ -735,6 +885,9 @@ pub const Document = struct {
             c.POPPLER_ANNOT_STRIKE_OUT => .strikeout,
             c.POPPLER_ANNOT_TEXT => .note,
             c.POPPLER_ANNOT_FREE_TEXT => .free_text,
+            c.POPPLER_ANNOT_INK => .ink,
+            c.POPPLER_ANNOT_SQUARE => .square,
+            c.POPPLER_ANNOT_CIRCLE => .circle,
             else => return null,
         };
         var r: c.PopplerRectangle = undefined;
@@ -772,6 +925,17 @@ pub const Document = struct {
                     defer c.g_free(pc);
                     const buf = try arena.create([7]u8);
                     e.font_color = store.formatColor(fromPopplerColor(pc.*), buf);
+                }
+            },
+            .ink => {
+                e.paths = try inkList(arena, obj);
+                e.width = borderWidth(obj);
+            },
+            .square, .circle => {
+                e.width = borderWidth(obj);
+                if (interiorColor(obj)) |rgb| {
+                    const buf = try arena.create([7]u8);
+                    e.interior = store.formatColor(rgb, buf);
                 }
             },
             .note => {},
@@ -823,6 +987,24 @@ pub const Document = struct {
                 c.poppler_annot_set_border_width(o, 0);
                 break :blk o;
             },
+            .ink => {
+                if (e.paths.len == 0) return error.NoPaths;
+                // newInk adds the annotation to the page itself.
+                const o = try self.newInk(e.page, e.paths, e.width orelse 1);
+                if (store.parseColor(e.color)) |rgb| {
+                    var pc = toPopplerColor(rgb);
+                    c.poppler_annot_set_color(o, &pc);
+                }
+                if (e.contents.len > 0) setContentsRaw(o, e.contents);
+                self.setLabel(o, e.author);
+                return o;
+            },
+            .square, .circle => blk: {
+                const o: *c.PopplerAnnot = (if (e.type == .square) c.poppler_annot_square_new(self.doc, &area) else c.poppler_annot_circle_new(self.doc, &area)) orelse return error.AnnotFailed;
+                c.poppler_annot_set_border_width(o, e.width orelse 1);
+                if (store.parseColor(e.interior)) |rgb| setInterior(o, rgb);
+                break :blk o;
+            },
         };
         errdefer c.g_object_unref(obj);
         if (e.type != .free_text) if (store.parseColor(e.color)) |rgb| {
@@ -830,12 +1012,16 @@ pub const Document = struct {
             c.poppler_annot_set_color(obj, &pc);
         };
         if (e.contents.len > 0) setContentsRaw(obj, e.contents);
-        if (e.author.len > 0) {
-            var abuf: [256]u8 = undefined;
-            if (std.fmt.bufPrintSentinel(&abuf, "{s}", .{e.author}, 0)) |z| c.poppler_annot_markup_set_label(@ptrCast(obj), z.ptr) else |_| {}
-        } else setAuthor(obj);
+        self.setLabel(obj, e.author);
         c.poppler_page_add_annot(self.pages[e.page], obj);
         return obj;
+    }
+
+    /// Sets the author to `author`, or to the configured one when empty.
+    fn setLabel(_: *Document, obj: *c.PopplerAnnot, author: []const u8) void {
+        if (author.len == 0) return setAuthor(obj);
+        var abuf: [256]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&abuf, "{s}", .{author}, 0)) |z| c.poppler_annot_markup_set_label(@ptrCast(obj), z.ptr) else |_| {}
     }
 
     /// The poppler-core annotation behind `obj`. poppler-glib makes a new

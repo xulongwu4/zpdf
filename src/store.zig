@@ -5,7 +5,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 
-pub const version: u32 = 1;
+pub const version: u32 = 2;
 
 /// A stored annotation, in PDF coordinates (points, origin bottom-left).
 pub const Entry = struct {
@@ -24,8 +24,14 @@ pub const Entry = struct {
     weight: i32 = 400,
     size: f64 = 12,
     font_color: ?[]const u8 = null,
+    /// Ink only: the strokes, each a list of x, y points.
+    paths: []const []const [2]f64 = &.{},
+    /// Ink, square and circle: line width in points.
+    width: ?f64 = null,
+    /// Square and circle: fill color "#rrggbb".
+    interior: ?[]const u8 = null,
 
-    pub const Type = enum { highlight, underline, strikeout, note, free_text };
+    pub const Type = enum { highlight, underline, strikeout, note, free_text, ink, square, circle };
 };
 
 pub const File = struct {
@@ -100,6 +106,23 @@ test "round trip" {
     try t.expectEqual(@as(i32, 700), b.weight);
     try t.expectEqual(@as(?[]const u8, null), b.color);
     try t.expectEqualStrings("/tmp/x.pdf", p.value.path);
+}
+
+test "ink round trip" {
+    const p0 = [_][2]f64{ .{ 1, 2 }, .{ 3, 4.5 } };
+    const paths = [_][]const [2]f64{&p0};
+    const entries = [_]Entry{
+        .{ .page = 0, .type = .ink, .rect = .{ 0, 0, 5, 5 }, .paths = &paths, .width = 2.5, .color = "#1f5fd6" },
+        .{ .page = 1, .type = .square, .rect = .{ 0, 0, 5, 5 }, .width = 1, .interior = "#ffeeee" },
+    };
+    const text = try encode(t.allocator, .{ .annotations = &entries });
+    defer t.allocator.free(text);
+    const p = try decode(t.allocator, text);
+    defer p.deinit();
+    try t.expectEqual(@as(f64, 4.5), p.value.annotations[0].paths[0][1][1]);
+    try t.expectEqual(@as(?f64, 2.5), p.value.annotations[0].width);
+    try t.expectEqual(Entry.Type.square, p.value.annotations[1].type);
+    try t.expectEqualStrings("#ffeeee", p.value.annotations[1].interior.?);
 }
 
 test "defaults and unknown fields" {

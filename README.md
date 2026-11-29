@@ -39,6 +39,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `v` | visual mode: select text (or drag with the mouse) |
 | `;` | label every word on screen; typing a label starts visual mode there |
 | `A` | annotation list |
+| `D` | draw mode: pen, lines, arrows, rectangles, ellipses |
 | right click | add a sticky note at the pointer |
 | shift + right click | add free text at the pointer |
 | double click | edit a text box or note |
@@ -146,6 +147,29 @@ To move a text box or note, press `m` on it in the list. Then `h` `j` `k` `l` mo
 `H` `J` `K` `L` 20 pt (counts work), Enter keeps the move and Esc cancels it. You can also drag it
 with the mouse.
 
+### Drawing
+
+Press `D` to enter draw mode; the status bar shows `DRAW` with the tool, color and width. Drag
+with the left mouse button on a page to draw. Other mouse buttons, the wheel and the normal
+keys (`j`, `k`, `J`, `gg`, zoom, …) still move the view. Each stroke or shape becomes one
+annotation, kept and saved like the others.
+
+| Keys | Action |
+|---|---|
+| `p` | pen: freehand strokes, smoothed; with a pen tablet the width follows pressure |
+| `l` `a` | line / arrow |
+| `r` `e` | rectangle / ellipse (from corner to corner) |
+| `f` | toggle a light fill for rectangles and ellipses |
+| `x` | eraser: deletes drawings it touches (ink and shapes only) |
+| `c` `C` | next / previous color |
+| `+` `-` | wider / thinner (0.5–20 pt) |
+| `u`, `^z` | undo the last drawing made this session |
+| Esc, `q`, `D` | leave draw mode |
+
+Pen strokes, lines and arrows are PDF Ink annotations; rectangles and ellipses are Square and
+Circle annotations. Other viewers show them, and the annotation panel (`A`) lists, previews and
+deletes them.
+
 ### Saving
 
 Annotations you make in zpdf are saved automatically to a local store. Nothing is written into the
@@ -154,8 +178,8 @@ PDF until you run `:w`.
 - The store keeps one JSON file per document in `$XDG_DATA_HOME/zpdf/annotations/` (usually
   `~/.local/share/zpdf/annotations/`). The file is named after the SHA-256 hash of the PDF's
   contents, so the annotations follow the document when you move, rename or copy it.
-- Each new highlight, underline, strikeout, note or text box, and each later edit, move or deletion
-  of it, updates the store at once. You can quit at any time without losing them.
+- Each new highlight, underline, strikeout, note, text box or drawing, and each later edit, move or
+  deletion of it, updates the store at once. You can quit at any time without losing them.
 - A hollow ring after the file name in the status bar means the document has annotations in the
   store that are not yet in the PDF.
 - `:w` writes all annotations into the PDF and then removes the store entry, since the annotations
@@ -206,6 +230,8 @@ off.
 | `text-font` | `sans`, `sans-bold`, `serif`, `mono` | `sans` |
 | `text-size` | 6–72 (pt) | 12 |
 | `text-color` | a color | `red` |
+| `draw-color` | a color: the starting pen color in draw mode | `red` |
+| `draw-width` | 0.5–20 (pt): the starting pen width | 2 |
 | `highlight-color`, `underline-color`, `strikeout-color`, `note-color` | a color | yellow, blue, red, yellow |
 | `author` | text written as the annotation author | your user name |
 | `recolor` | boolean: start with dark pages | off |
@@ -226,7 +252,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
 `zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `word-hints`, `visual`, `annots`,
-`thumbnails`, `thumb-strip`,
+`thumbnails`, `thumb-strip`, `draw`,
 `jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
 `close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
@@ -267,6 +293,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/complete.zig` | command-line completion: candidates for commands, options, actions |
 | `src/thumbs.zig` | thumbnail grid geometry and keyboard movement |
 | `src/thumbnailer.zig` | `--thumbnail` mode for file managers |
+| `src/ink.zig` | drawing geometry: stroke smoothing, pressure widths, arrows, hit tests |
 | `src/store.zig` | annotation store: JSON format, content hash, file paths |
 | `src/recolor.zig` | dark-mode pixel recolor |
 | `src/hints.zig` | link hint labels |

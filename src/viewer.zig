@@ -7,6 +7,7 @@ const L = @import("layout.zig");
 const input = @import("input.zig");
 const hints = @import("hints.zig");
 const docmod = @import("document.zig");
+const inkgeo = @import("ink.zig");
 const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
@@ -21,7 +22,32 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move, thumbs };
+const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move, thumbs, draw };
+
+/// Draw-mode tools.
+const Tool = enum {
+    pen,
+    line,
+    arrow,
+    rect,
+    ellipse,
+    eraser,
+
+    fn label(t: Tool) []const u8 {
+        return switch (t) {
+            .pen => "Pen",
+            .line => "Line",
+            .arrow => "Arrow",
+            .rect => "Rectangle",
+            .ellipse => "Ellipse",
+            .eraser => "Eraser",
+        };
+    }
+};
+
+/// A drawing made this session, for undo: its buffer, page and poppler-core
+/// annotation (see `Document.annotCore`).
+const Stroke = struct { buf: *Buffer, page: usize, core: ?*anyopaque };
 const ZoomMode = enum { fit_width, fit_page, custom };
 
 /// A rendered page. `tex` wraps the same pixels for the GPU; it is made on
@@ -108,7 +134,7 @@ const Move = struct {
     sprite_dy: f64 = 0,
 };
 
-const Cursor = enum { default, text, move };
+const Cursor = enum { default, text, move, crosshair };
 
 /// A document and its annotation state, shared by every pane that shows it.
 const Buffer = struct {
@@ -321,6 +347,17 @@ pub const Viewer = struct {
     annot_origin: f64 = 0,
     cursor: Cursor = .default,
     text_style: docmod.TextStyle = .{},
+    /// Draw mode: tool, pen color and width (points), and shape fill.
+    tool: Tool = .pen,
+    pen_color: [3]u8 = config.text_colors[0],
+    pen_width: f64 = 2,
+    pen_fill: bool = false,
+    /// The stroke being drawn, in points on `stroke_page`.
+    stroke: std.ArrayList(inkgeo.Sample) = .empty,
+    stroke_page: usize = 0,
+    drawing: bool = false,
+    /// Drawings made this session, newest last.
+    strokes: std.ArrayList(Stroke) = .empty,
     moving: ?Move = null,
     drag_grab: ?AnnotRef = null,
     quit_armed: i64 = 0,
@@ -462,6 +499,8 @@ pub const Viewer = struct {
         v.parser.bindings = v.cfg.bindings();
         v.dark = st.recolor;
         v.text_style = .{ .font = st.text_font, .size = st.text_size, .color = st.text_color };
+        v.pen_color = st.draw_color;
+        v.pen_width = st.draw_width;
     }
 
     /// `:set`, `:map` and `:unmap` typed at the command line.
@@ -482,6 +521,8 @@ pub const Viewer = struct {
                     .text_color => v.text_style.color = st.text_color,
                     .recolor => v.dark = st.recolor,
                     .recolor_lightcolor, .recolor_darkcolor => v.dropDarkRenders(),
+                    .draw_color => v.pen_color = st.draw_color,
+                    .draw_width => v.pen_width = st.draw_width,
                     else => {},
                 }
                 v.showOption(o);
@@ -522,6 +563,8 @@ pub const Viewer = struct {
         v.links.deinit(v.gpa);
         v.word_hints.deinit(v.gpa);
         v.annot_list.deinit(v.gpa);
+        v.stroke.deinit(v.gpa);
+        v.strokes.deinit(v.gpa);
         v.comp_arena.deinit();
         for ([_]?*c.PangoFontDescription{ v.f_ui, v.f_bold, v.f_title, v.f_hero, v.f_mono }) |f| c.pango_font_description_free(f);
         v.gpa.destroy(v);
@@ -1469,6 +1512,7 @@ pub const Viewer = struct {
             .annots => v.annotsKey(key),
             .move => v.moveKey(key),
             .thumbs => v.thumbKey(key),
+            .draw => v.drawKey(key),
             .hints => v.hintKey(key),
             .help => v.mode = .normal,
         }
@@ -1533,6 +1577,7 @@ pub const Viewer = struct {
             .annots => v.openAnnots(),
             .thumbnails => v.openThumbs(),
             .thumb_strip => v.toggleStrip(),
+            .draw => v.enterDraw(),
             .jump_back => v.jumpBack(),
             .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) v.reload(),
             .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
@@ -2393,6 +2438,249 @@ pub const Viewer = struct {
         v.queueDraw();
     }
 
+    // ── drawing ─────────────────────────────────────────────────────────
+
+    fn enterDraw(v: *Viewer) void {
+        if (v.doc() == null) return;
+        v.mode = .draw;
+        v.setCursor(.crosshair);
+    }
+
+    fn leaveDraw(v: *Viewer) void {
+        v.mode = .normal;
+        v.drawing = false;
+        v.stroke.clearRetainingCapacity();
+        v.setCursor(.default);
+    }
+
+    fn drawKey(v: *Viewer, key: input.Key) void {
+        if (key.special) |sp| if (sp == .escape) return v.leaveDraw();
+        if (key.ctrl and key.char == 'z') return v.undoStroke();
+        var pbuf: [24]u8 = undefined;
+        if (!key.ctrl and key.special == null and v.parser.pendingText(&pbuf).len == 0) {
+            const tool: ?Tool = switch (key.char) {
+                'p' => .pen,
+                'l' => .line,
+                'a' => .arrow,
+                'r' => .rect,
+                'e' => .ellipse,
+                'x' => .eraser,
+                else => null,
+            };
+            if (tool) |t| {
+                v.tool = t;
+                return;
+            }
+            switch (key.char) {
+                'c', 'C' => {
+                    const pal = &config.text_colors;
+                    var i: usize = 0;
+                    while (i < pal.len and !std.mem.eql(u8, &pal[i], &v.pen_color)) i += 1;
+                    const next = if (i == pal.len) 0 else if (key.char == 'c') (i + 1) % pal.len else (i + pal.len - 1) % pal.len;
+                    v.pen_color = pal[next];
+                    return;
+                },
+                '+', '=' => {
+                    v.pen_width = @min(config.draw_width_max, v.pen_width * 1.25);
+                    return;
+                },
+                '-' => {
+                    v.pen_width = @max(config.draw_width_min, v.pen_width / 1.25);
+                    return;
+                },
+                'f' => {
+                    v.pen_fill = !v.pen_fill;
+                    return v.toast("Shape fill {s}", .{if (v.pen_fill) "on" else "off"});
+                },
+                'u' => return v.undoStroke(),
+                'q', 'D' => return v.leaveDraw(),
+                else => {},
+            }
+        }
+        // Everything else navigates as in normal mode.
+        v.normalKey(key);
+    }
+
+    /// Starts a stroke at the pane point (x, y); false when not on a page.
+    fn beginStroke(v: *Viewer, x: f64, y: f64, pressure: ?f64) bool {
+        const pp = v.pagePoint(x, y) orelse return false;
+        v.stroke.clearRetainingCapacity();
+        v.stroke_page = pp.page;
+        v.drawing = true;
+        if (v.tool == .eraser) {
+            v.eraseAt(pp.page, pp.x, pp.y);
+        } else v.stroke.append(v.gpa, .{ .x = pp.x, .y = pp.y, .p = pressure }) catch {};
+        v.queueDraw();
+        return true;
+    }
+
+    fn extendStroke(v: *Viewer, x: f64, y: f64, pressure: ?f64) void {
+        const l = v.doc() orelse return;
+        const r = l.lay.pageRect(v.stroke_page);
+        const ppu = l.lay.ppu;
+        const px = std.math.clamp((x + v.p.sx - r.x) / ppu, 0, r.w / ppu);
+        const py = std.math.clamp((y + v.p.sy - r.y) / ppu, 0, r.h / ppu);
+        if (v.tool == .eraser) return v.eraseAt(v.stroke_page, px, py);
+        v.stroke.append(v.gpa, .{ .x = px, .y = py, .p = pressure }) catch {};
+        v.queueDraw();
+    }
+
+    /// Turns the finished stroke into an annotation.
+    fn finishStroke(v: *Viewer) void {
+        v.drawing = false;
+        defer v.stroke.clearRetainingCapacity();
+        const l = v.doc() orelse return;
+        const pts = v.stroke.items;
+        if (pts.len == 0 or v.tool == .eraser) return v.queueDraw();
+        const page = v.stroke_page;
+        const a: [2]f64 = .{ pts[0].x, pts[0].y };
+        const b: [2]f64 = .{ pts[pts.len - 1].x, pts[pts.len - 1].y };
+        const doc_ = &l.buf.doc;
+        const w = v.pen_width;
+        const obj: *c.PopplerAnnot = switch (v.tool) {
+            .eraser => unreachable,
+            .pen => blk: {
+                const sm = inkgeo.smooth(v.gpa, pts, 0.75 / l.lay.ppu) catch return;
+                defer v.gpa.free(sm);
+                var dot: [2]inkgeo.Sample = undefined;
+                const use: []const inkgeo.Sample = if (sm.len >= 2) sm else dot: {
+                    dot = .{ sm[0], .{ .x = sm[0].x + 0.01, .y = sm[0].y, .p = sm[0].p } };
+                    break :dot &dot;
+                };
+                const paths = inkgeo.strokePaths(v.gpa, use, w) catch return;
+                defer paths.deinit(v.gpa);
+                break :blk doc_.addInk(page, paths.paths, paths.line_width, v.pen_color) catch return v.toast("Cannot add the drawing", .{});
+            },
+            .line, .arrow => blk: {
+                if (std.math.hypot(b[0] - a[0], b[1] - a[1]) < 1) return v.queueDraw();
+                if (v.tool == .line) {
+                    const seg = [_][2]f64{ a, b };
+                    const paths = [_][]const [2]f64{&seg};
+                    break :blk doc_.addInk(page, &paths, w, v.pen_color) catch return v.toast("Cannot add the drawing", .{});
+                }
+                const paths = inkgeo.arrowPaths(v.gpa, a, b, w) catch return;
+                defer paths.deinit(v.gpa);
+                break :blk doc_.addInk(page, paths.paths, w, v.pen_color) catch return v.toast("Cannot add the drawing", .{});
+            },
+            .rect, .ellipse => blk: {
+                const r: L.Rect = .{ .x = @min(a[0], b[0]), .y = @min(a[1], b[1]), .w = @abs(b[0] - a[0]), .h = @abs(b[1] - a[1]) };
+                if (r.w < 1 or r.h < 1) return v.queueDraw();
+                const fill_rgb: ?[3]u8 = if (v.pen_fill) tint(v.pen_color) else null;
+                break :blk doc_.addShape(page, if (v.tool == .rect) .rect else .ellipse, r, w, v.pen_color, fill_rgb) catch return v.toast("Cannot add the drawing", .{});
+            },
+        };
+        const core = docmod.Document.annotCore(obj);
+        v.annotChanged(l, page, v.storeNew(l.buf, page, obj));
+        v.strokes.append(v.gpa, .{ .buf = l.buf, .page = page, .core = core }) catch {};
+    }
+
+    /// Deletes the drawings (ink and shapes) touching (x, y) on `page`.
+    fn eraseAt(v: *Viewer, page: usize, x: f64, y: f64) void {
+        const l = v.doc() orelse return;
+        const radius = 6 / l.lay.ppu;
+        var erased = false;
+        outer: while (true) {
+            for (v.pageAnnots(l, page), 0..) |a, k| {
+                if (a.kind != .ink and a.kind != .shape) continue;
+                if (!l.buf.doc.hitsDrawing(page, a.obj, .{ x, y }, radius)) continue;
+                v.removeAnnot(l, .{ .page = page, .idx = k });
+                erased = true;
+                continue :outer;
+            }
+            break;
+        }
+        if (erased) v.queueDraw();
+    }
+
+    /// Removes the newest drawing made this session that still exists.
+    fn undoStroke(v: *Viewer) void {
+        while (v.strokes.pop()) |st| {
+            const l = v.loadedFor(st.buf) orelse continue;
+            for (v.pageAnnots(l, st.page), 0..) |a, k| {
+                if (docmod.Document.annotCore(a.obj) != st.core) continue;
+                v.removeAnnot(l, .{ .page = st.page, .idx = k });
+                return v.toast("Undone", .{});
+            }
+        }
+        v.toast("Nothing to undo", .{});
+    }
+
+    /// A pane's view of `buf`, if any pane still shows it.
+    fn loadedFor(v: *Viewer, buf: *Buffer) ?*Loaded {
+        for (v.panes.items) |q| if (q.loaded) |*ql| if (ql.buf == buf) return ql;
+        return null;
+    }
+
+    /// The stroke in progress, drawn over page `i` at (x, y).
+    fn drawStroke(v: *Viewer, cr: *c.cairo_t, l: *Loaded, x: f64, y: f64) void {
+        const ppu = l.lay.ppu;
+        const pts = v.stroke.items;
+        if (pts.len == 0) return;
+        c.cairo_save(cr);
+        defer c.cairo_restore(cr);
+        c.cairo_translate(cr, x, y);
+        c.cairo_scale(cr, ppu, ppu);
+        c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+        c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+        setRgb8(cr, v.pen_color);
+        const w = v.pen_width;
+        const a = pts[0];
+        const b = pts[pts.len - 1];
+        switch (v.tool) {
+            .eraser => {},
+            .pen => {
+                if (pts.len == 1) {
+                    c.cairo_arc(cr, a.x, a.y, inkgeo.widthAt(w, a.p) / 2, 0, 2 * pi);
+                    return c.cairo_fill(cr);
+                }
+                for (pts[0 .. pts.len - 1], pts[1..]) |p, q| {
+                    c.cairo_set_line_width(cr, inkgeo.widthAt(w, q.p));
+                    c.cairo_move_to(cr, p.x, p.y);
+                    c.cairo_line_to(cr, q.x, q.y);
+                    c.cairo_stroke(cr);
+                }
+            },
+            .line => {
+                c.cairo_set_line_width(cr, w);
+                c.cairo_move_to(cr, a.x, a.y);
+                c.cairo_line_to(cr, b.x, b.y);
+                c.cairo_stroke(cr);
+            },
+            .arrow => {
+                const paths = inkgeo.arrowPaths(v.gpa, .{ a.x, a.y }, .{ b.x, b.y }, w) catch return;
+                defer paths.deinit(v.gpa);
+                c.cairo_set_line_width(cr, w);
+                for (paths.paths) |path| {
+                    c.cairo_move_to(cr, path[0][0], path[0][1]);
+                    for (path[1..]) |q| c.cairo_line_to(cr, q[0], q[1]);
+                    c.cairo_stroke(cr);
+                }
+            },
+            .rect, .ellipse => {
+                const rx = @min(a.x, b.x) + w / 2;
+                const ry = @min(a.y, b.y) + w / 2;
+                const rw = @max(0.01, @abs(b.x - a.x) - w);
+                const rh = @max(0.01, @abs(b.y - a.y) - w);
+                if (v.tool == .rect) {
+                    c.cairo_rectangle(cr, rx, ry, rw, rh);
+                } else {
+                    c.cairo_save(cr);
+                    c.cairo_translate(cr, rx + rw / 2, ry + rh / 2);
+                    c.cairo_scale(cr, rw / 2, rh / 2);
+                    c.cairo_arc(cr, 0, 0, 1, 0, 2 * pi);
+                    c.cairo_restore(cr);
+                }
+                if (v.pen_fill) {
+                    setRgb8(cr, tint(v.pen_color));
+                    c.cairo_fill_preserve(cr);
+                    setRgb8(cr, v.pen_color);
+                }
+                c.cairo_set_line_width(cr, w);
+                c.cairo_stroke(cr);
+            },
+        }
+    }
+
     /// Page coordinates (points) under the widget point (x, y), if on a page.
     fn pagePoint(v: *Viewer, x: f64, y: f64) ?PagePoint {
         if (y > v.p.vh) return null;
@@ -2593,6 +2881,7 @@ pub const Viewer = struct {
             .default => null,
             .text => "text",
             .move => "move",
+            .crosshair => "crosshair",
         });
     }
 
@@ -2612,6 +2901,7 @@ pub const Viewer = struct {
             .normal => if (v.movableAt(x, y) != null) .move else .text,
             .visual => .text,
             .move => .move,
+            .draw => .crosshair,
             else => .default,
         });
         const same = if (found) |f| (if (v.p.hover) |h| f.page == h.page and f.idx == h.idx else false) else v.p.hover == null;
@@ -2938,6 +3228,7 @@ pub const Viewer = struct {
 
         if (v.isFocus()) {
             if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
+            if (v.mode == .draw and v.drawing and v.stroke_page == i) v.drawStroke(cr, l, x, y);
             v.drawAnnotMarks(cr, l, i, x, y);
         }
     }
@@ -3467,6 +3758,7 @@ pub const Viewer = struct {
         .{ "m  u  s", "highlight / underline / strike" },
         .{ "c  t  T  y", "comment / note / text / copy" },
         .{ "A", "annotations: e edit, m move" },
+        .{ "D", "draw: pen, line, arrow, shapes" },
         .{ "+  -  z", "zoom in / out / 100%" },
         .{ "s  a", "fit width / fit page" },
         .{ "/", "search (smart case)" },
@@ -3632,12 +3924,13 @@ pub const Viewer = struct {
                 rx -= drawRight(cr, std.fmt.bufPrint(&cbuf, "{d}", .{v.thumb_count}) catch "", v.f_mono, rx, mid, theme.accent) + 18;
             }
         };
-        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move) {
+        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move or v.mode == .draw) {
             const tip: []const u8 = switch (v.mode) {
                 .outline => "j k move   \u{21b5} open   esc close",
                 .visual => "; word   m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
                 .annots => "j k select   \u{21b5} go   e edit   m move   d delete   esc back",
                 .move => "h j k l nudge   H J K L faster   \u{21b5} done   esc cancel",
+                .draw => "p l a r e x tool   c color   + - width   f fill   u undo   esc",
                 else => "type a label   esc cancel",
             };
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
@@ -3679,6 +3972,29 @@ pub const Viewer = struct {
                 var sbuf: [64]u8 = undefined;
                 const info = std.fmt.bufPrint(&sbuf, "{d:.0}, {d:.0} pt  \u{00b7}  p. {d}", .{ m.x, m.y, m.page + 1 }) catch "";
                 _ = drawText(cr, info, v.f_ui, pad + pw + 10, mid, theme.muted, 1, null);
+            }
+        } else if (v.mode == .draw) {
+            const pill = "DRAW";
+            const pw = measure(cr, pill, v.f_mono) + 14;
+            roundRect(cr, pad - 2, mid - 9.5, pw, 19, 9.5);
+            setColor(cr, theme.accent, 0.2);
+            c.cairo_fill(cr);
+            _ = drawText(cr, pill, v.f_mono, pad + 5, mid, theme.accent, 1, null);
+            var lx = pad + pw + 10;
+            lx += drawText(cr, v.tool.label(), v.f_bold, lx, mid, theme.fg, 0.9, null) + 12;
+            if (v.tool != .eraser) {
+                c.cairo_new_path(cr);
+                c.cairo_arc(cr, lx + 4.5, mid, 4.5, 0, 2 * pi);
+                setRgb8(cr, v.pen_color);
+                c.cairo_fill_preserve(cr);
+                setColor(cr, theme.fg, 0.6);
+                c.cairo_set_line_width(cr, 1);
+                c.cairo_stroke(cr);
+                lx += 16;
+                var wbuf: [48]u8 = undefined;
+                const fill_word: []const u8 = if (v.pen_fill and (v.tool == .rect or v.tool == .ellipse)) "  \u{00b7}  filled" else "";
+                const info = std.fmt.bufPrint(&wbuf, "{d:.1} pt{s}", .{ v.pen_width, fill_word }) catch "";
+                _ = drawText(cr, info, v.f_ui, lx, mid, theme.muted, 1, null);
             }
         } else if (v.mode == .visual) {
             const pill = "VISUAL";
@@ -3815,6 +4131,23 @@ fn onSnapshot(widget: [*c]c.GtkWidget, s: ?*c.GtkSnapshot) callconv(.c) void {
 }
 
 // ── cairo / pango helpers ───────────────────────────────────────────────
+
+/// Pen pressure (0..1) of the gesture's current event, when the device reports it.
+fn pressureOf(gesture: ?*anyopaque) ?f64 {
+    const ev = c.gtk_event_controller_get_current_event(@ptrCast(gesture)) orelse return null;
+    // Mice report a pressure axis too (always 0 on X11); trust only pens.
+    if (c.gdk_event_get_device_tool(ev) == null) return null;
+    var p: f64 = 0;
+    if (c.gdk_event_get_axis(ev, @intCast(c.GDK_AXIS_PRESSURE), &p) == 0) return null;
+    return p;
+}
+
+/// A light tint of `rgb` for shape fills.
+fn tint(rgb: [3]u8) [3]u8 {
+    var out: [3]u8 = undefined;
+    for (rgb, &out) |ch, *o| o.* = ch + @as(u8, @intFromFloat(@as(f64, @floatFromInt(255 - ch)) * 0.7));
+    return out;
+}
 
 fn setColor(cr: *c.cairo_t, col: theme.Rgb, a: f64) void {
     c.cairo_set_source_rgba(cr, col.r, col.g, col.b, a);
@@ -4067,6 +4400,11 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
         return;
     }
     const button = c.gtk_gesture_single_get_current_button(@ptrCast(gesture));
+    // Draw mode: the left button draws on a page; other buttons pan.
+    if (v.mode == .draw) {
+        if (button == 1) _ = v.beginStroke(v.drag_bx, v.drag_by, pressureOf(gesture));
+        return;
+    }
     if (button != 1 or (v.mode != .normal and v.mode != .visual)) return;
     if (v.mode == .normal and !v.focus_click) {
         if (v.movableAt(v.drag_bx, v.drag_by)) |ref| {
@@ -4082,9 +4420,10 @@ fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(
     v.drag_select = true;
 }
 
-fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c) void {
+fn onDragUpdate(gesture: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.drag_pane != v.p) return;
+    if (v.drawing) return v.extendStroke(v.drag_bx + ox, v.drag_by + oy, pressureOf(gesture));
     if (v.drag_grab) |ref| {
         if (!v.sel_drag) {
             if (ox * ox + oy * oy < 16) return;
@@ -4114,6 +4453,7 @@ fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callconv(.c)
 fn onDragEnd(_: ?*anyopaque, _: f64, _: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     v.drag_grab = null;
+    if (v.drawing) v.finishStroke();
     if (v.mode == .move) if (v.moving) |m| if (!m.panel) v.endMove(true);
 }
 

@@ -73,7 +73,7 @@ pub fn values(o: config.Option) []const []const u8 {
     return switch (o) {
         .text_fonts => &font_set_words,
         .text_font => &config.font_names,
-        .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color, .recolor_lightcolor, .recolor_darkcolor => color_words,
+        .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color, .recolor_lightcolor, .recolor_darkcolor, .draw_color => color_words,
         .zoom => &fit_words,
         else => &.{},
     };

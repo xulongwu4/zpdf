@@ -39,6 +39,8 @@ pub const color_names = [_]NamedColor{
 
 pub const text_size_min: f64 = 6;
 pub const text_size_max: f64 = 72;
+pub const draw_width_min: f64 = 0.5;
+pub const draw_width_max: f64 = 20;
 
 pub const Settings = struct {
     text_fonts: FontSet = .pdf,
@@ -58,6 +60,9 @@ pub const Settings = struct {
     /// white (the paper), `recolor-darkcolor` replaces black (the ink).
     recolor_lightcolor: [3]u8 = .{ 0x1b, 0x1b, 0x21 },
     recolor_darkcolor: [3]u8 = .{ 0xd6, 0xd6, 0xde },
+    /// Drawing: pen color and width in points.
+    draw_color: [3]u8 = text_colors[0],
+    draw_width: f64 = 2,
     author_buf: [128]u8 = undefined,
     author_len: usize = 0,
 
@@ -83,6 +88,8 @@ pub const Option = enum {
     note_color,
     recolor_lightcolor,
     recolor_darkcolor,
+    draw_color,
+    draw_width,
     author,
 
     pub fn name(o: Option) []const u8 {
@@ -187,6 +194,11 @@ pub const Config = struct {
                 if (n < text_size_min or n > text_size_max) return .{ .err = "Size must be 6 to 72" };
                 st.text_size = n;
             },
+            .draw_width => {
+                const n = parseNumber(value) orelse return .{ .err = "Expected a number" };
+                if (n < draw_width_min or n > draw_width_max) return .{ .err = "Width must be 0.5 to 20" };
+                st.draw_width = n;
+            },
             .scroll_step => {
                 const n = parseNumber(value) orelse return .{ .err = "Expected a number" };
                 if (n < 1 or n > 2000) return .{ .err = "Step must be 1 to 2000" };
@@ -201,7 +213,7 @@ pub const Config = struct {
                 if (n < 10 or n > 800) return .{ .err = "Zoom must be 10% to 800%" };
                 break :blk .{ .pct = n };
             },
-            .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color, .recolor_lightcolor, .recolor_darkcolor => {
+            .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color, .recolor_lightcolor, .recolor_darkcolor, .draw_color => {
                 const rgb = parseColor(value) orelse return .{ .err = "Expected a color name or #rrggbb" };
                 switch (o) {
                     .text_color => st.text_color = rgb,
@@ -210,6 +222,7 @@ pub const Config = struct {
                     .strikeout_color => st.strikeout_color = rgb,
                     .recolor_lightcolor => st.recolor_lightcolor = rgb,
                     .recolor_darkcolor => st.recolor_darkcolor = rgb,
+                    .draw_color => st.draw_color = rgb,
                     else => st.note_color = rgb,
                 }
             },
@@ -237,6 +250,7 @@ pub const Config = struct {
             .text_font => w.writeAll(font_names[@min(st.text_font, font_names.len - 1)]),
             .text_size => w.print("{d}", .{st.text_size}),
             .scroll_step => w.print("{d}", .{st.scroll_step}),
+            .draw_width => w.print("{d}", .{st.draw_width}),
             .recolor => w.writeAll(if (st.recolor) "true" else "false"),
             .smooth_scroll => w.writeAll(if (st.smooth_scroll) "true" else "false"),
             .tabs_in_titlebar => w.writeAll(if (st.tabs_in_titlebar) "true" else "false"),
@@ -252,6 +266,7 @@ pub const Config = struct {
             .note_color => writeColor(w, st.note_color),
             .recolor_lightcolor => writeColor(w, st.recolor_lightcolor),
             .recolor_darkcolor => writeColor(w, st.recolor_darkcolor),
+            .draw_color => writeColor(w, st.draw_color),
             .author => w.writeAll(st.author()),
         };
     }
@@ -425,6 +440,11 @@ test "set options" {
     try t.expectEqual(text_colors[1], cfg.settings.text_color);
     _ = cfg.apply("set highlight-color #abc");
     try t.expectEqual([3]u8{ 0xaa, 0xbb, 0xcc }, cfg.settings.highlight_color);
+    try t.expectEqual(Effect{ .set = .draw_width }, cfg.apply("set draw-width 3.5"));
+    try t.expectEqual(@as(f64, 3.5), cfg.settings.draw_width);
+    try t.expectEqual(Effect{ .set = .draw_color }, cfg.apply("set draw-color blue"));
+    try t.expectEqual(text_colors[1], cfg.settings.draw_color);
+    try t.expect(cfg.apply("set draw-width 50") == .err);
     try t.expectEqual(Effect{ .set = .recolor_lightcolor }, cfg.apply("set recolor-lightcolor #102030"));
     try t.expectEqual([3]u8{ 0x10, 0x20, 0x30 }, cfg.settings.recolor_lightcolor);
     _ = cfg.apply("set recolor-darkcolor white");
