@@ -3251,12 +3251,13 @@ pub const Viewer = struct {
             c.cairo_save(cr);
             defer c.cairo_restore(cr);
             c.cairo_translate(cr, x + b[0], y + b[1]);
-            const k = badgeScale(ppu);
+            // The shape below is designed 14 units wide; scale it to badge_w.
+            const k = badgeScale(ppu) * badge_w / 14;
             c.cairo_scale(cr, k, k);
             const bx: f64 = 0;
             const by: f64 = 0;
-            const bw = badge_w;
-            const bh = badge_w * 0.78;
+            const bw: f64 = 14;
+            const bh: f64 = 14 * 0.78;
             // Bubble with a tail at the lower left.
             c.cairo_new_path(cr);
             roundRect(cr, bx - bw / 2, by - bh / 2 - 1.5, bw, bh, 3.5);
@@ -3267,11 +3268,11 @@ pub const Viewer = struct {
             setRgb8(cr, a.color orelse docmod.settings.highlight_color);
             c.cairo_fill_preserve(cr);
             c.cairo_set_source_rgba(cr, 0.1, 0.1, 0.13, 0.9);
-            c.cairo_set_line_width(cr, 1.2);
+            c.cairo_set_line_width(cr, 1.6);
             c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
             c.cairo_stroke(cr);
             // Two text lines inside.
-            c.cairo_set_line_width(cr, 1.3);
+            c.cairo_set_line_width(cr, 1.7);
             c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
             c.cairo_move_to(cr, bx - 3.5, by - 3.5);
             c.cairo_line_to(cr, bx + 3.5, by - 3.5);
@@ -4222,7 +4223,7 @@ fn onSnapshot(widget: [*c]c.GtkWidget, s: ?*c.GtkSnapshot) callconv(.c) void {
 // ── cairo / pango helpers ───────────────────────────────────────────────
 
 /// Width of a comment badge in pixels at 100% zoom; it scales with the page.
-const badge_w: f64 = 14;
+const badge_w: f64 = 9;
 
 /// Scale of comment badges at `ppu` pixels per point.
 fn badgeScale(ppu: f64) f64 {
@@ -4240,8 +4241,8 @@ fn badgeCenter(a: docmod.Annot, ppu: f64, pw: f64, ph: f64) [2]f64 {
     const k = badgeScale(ppu);
     const half = (badge_w / 2 + 2) * k;
     return .{
-        std.math.clamp((a.rect.x + a.rect.w) * ppu + 4 * k, half, @max(half, pw - half)),
-        std.math.clamp(a.rect.y * ppu - 5 * k, half, @max(half, ph - half)),
+        std.math.clamp((a.rect.x + a.rect.w) * ppu + 3 * k, half, @max(half, pw - half)),
+        std.math.clamp(a.rect.y * ppu + 1 * k, half, @max(half, ph - half)),
     };
 }
 
