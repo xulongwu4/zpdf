@@ -48,6 +48,7 @@ pub const Settings = struct {
     recolor: bool = false,
     zoom: Zoom = .width,
     smooth_scroll: bool = true,
+    tabs_in_titlebar: bool = false,
     scroll_step: f64 = 64,
     highlight_color: [3]u8 = .{ 0xff, 0xd8, 0x4d },
     underline_color: [3]u8 = .{ 0x3d, 0x8b, 0xfd },
@@ -70,6 +71,7 @@ pub const Option = enum {
     recolor,
     zoom,
     smooth_scroll,
+    tabs_in_titlebar,
     scroll_step,
     highlight_color,
     underline_color,
@@ -84,7 +86,7 @@ pub const Option = enum {
     }
 
     fn isBool(o: Option) bool {
-        return o == .recolor or o == .smooth_scroll;
+        return o == .recolor or o == .smooth_scroll or o == .tabs_in_titlebar;
     }
 };
 
@@ -158,7 +160,11 @@ pub const Config = struct {
         if (query) return .{ .show = o };
         const st = &self.settings;
         if (o.isBool()) {
-            const p: *bool = if (o == .recolor) &st.recolor else &st.smooth_scroll;
+            const p: *bool = switch (o) {
+                .recolor => &st.recolor,
+                .smooth_scroll => &st.smooth_scroll,
+                else => &st.tabs_in_titlebar,
+            };
             if (negate or toggle) {
                 if (value.len > 0) return .{ .err = "Unexpected value" };
                 p.* = if (toggle) !p.* else false;
@@ -205,7 +211,7 @@ pub const Config = struct {
                 @memcpy(st.author_buf[0..name.len], name);
                 st.author_len = name.len;
             },
-            .recolor, .smooth_scroll => unreachable,
+            .recolor, .smooth_scroll, .tabs_in_titlebar => unreachable,
         }
         return .{ .set = o };
     }
@@ -225,6 +231,7 @@ pub const Config = struct {
             .scroll_step => w.print("{d}", .{st.scroll_step}),
             .recolor => w.writeAll(if (st.recolor) "true" else "false"),
             .smooth_scroll => w.writeAll(if (st.smooth_scroll) "true" else "false"),
+            .tabs_in_titlebar => w.writeAll(if (st.tabs_in_titlebar) "true" else "false"),
             .zoom => switch (st.zoom) {
                 .width => w.writeAll("width"),
                 .page => w.writeAll("page"),
@@ -428,6 +435,8 @@ test "bool options" {
     try t.expect(cfg.settings.recolor);
     _ = cfg.apply("set smooth-scroll false");
     try t.expect(!cfg.settings.smooth_scroll);
+    _ = cfg.apply("set tabs-in-titlebar");
+    try t.expect(cfg.settings.tabs_in_titlebar);
     try t.expectEqual(Effect{ .show = .recolor }, cfg.apply("set recolor?"));
     try t.expectEqual(Effect{ .show = .text_size }, cfg.apply("set text-size"));
 }

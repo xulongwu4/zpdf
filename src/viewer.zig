@@ -208,6 +208,8 @@ pub const Viewer = struct {
     window: [*c]c.GtkWidget,
     area: [*c]c.GtkWidget,
     title_label: [*c]c.GtkWidget,
+    /// Tab bar inside the title bar (`tabs-in-titlebar`); hidden otherwise.
+    tab_area: [*c]c.GtkWidget,
     running: bool = true,
 
     /// The pane commands act on: the focused pane, except while drawing,
@@ -312,7 +314,14 @@ pub const Viewer = struct {
         const label = c.gtk_label_new("zpdf");
         c.gtk_widget_add_css_class(label, "zp-title");
         c.gtk_label_set_ellipsize(@ptrCast(label), c.PANGO_ELLIPSIZE_MIDDLE);
-        c.gtk_window_handle_set_child(@ptrCast(handle), label);
+        c.gtk_widget_set_hexpand(label, 1);
+        const tab_area = c.gtk_drawing_area_new();
+        c.gtk_widget_set_hexpand(tab_area, 1);
+        c.gtk_widget_set_visible(tab_area, 0);
+        const title_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0);
+        c.gtk_box_append(@ptrCast(title_box), label);
+        c.gtk_box_append(@ptrCast(title_box), tab_area);
+        c.gtk_window_handle_set_child(@ptrCast(handle), title_box);
         c.gtk_window_set_titlebar(@ptrCast(win), handle);
 
         const area = c.gtk_drawing_area_new();
@@ -327,6 +336,7 @@ pub const Viewer = struct {
             .window = win,
             .area = area,
             .title_label = label,
+            .tab_area = tab_area,
             .f_ui = c.pango_font_description_from_string(theme.font_ui),
             .f_bold = c.pango_font_description_from_string(theme.font_ui_bold),
             .f_title = c.pango_font_description_from_string(theme.font_title),
@@ -335,6 +345,10 @@ pub const Viewer = struct {
         };
 
         c.gtk_drawing_area_set_draw_func(@ptrCast(area), &onDraw, v, null);
+        c.gtk_drawing_area_set_draw_func(@ptrCast(tab_area), &onDrawTabs, v, null);
+        const tab_click = c.gtk_gesture_click_new();
+        connect(tab_click, "pressed", &onTabPress, v);
+        c.gtk_widget_add_controller(tab_area, @ptrCast(tab_click));
 
         const key = c.gtk_event_controller_key_new();
         c.gtk_event_controller_set_propagation_phase(key, c.GTK_PHASE_CAPTURE);
@@ -1000,7 +1014,7 @@ pub const Viewer = struct {
     fn layoutTab(v: *Viewer) void {
         const w: f64 = @floatFromInt(c.gtk_widget_get_width(v.area));
         const h: f64 = @floatFromInt(c.gtk_widget_get_height(v.area));
-        const top: f64 = if (v.tabs.items.len > 1) tab_h else 0;
+        const top = v.tabBarH();
         const left: f64 = if (v.strip) thumbs.strip_w else 0;
         layoutNode(v.tab().root, left, top, @max(0, w - left), @max(0, h - bar_h - top));
     }
@@ -1171,6 +1185,12 @@ pub const Viewer = struct {
 
     fn queueDraw(v: *Viewer) void {
         c.gtk_widget_queue_draw(v.area);
+        const in_title = v.tabsInTitlebar();
+        if ((c.gtk_widget_get_visible(v.tab_area) != 0) != in_title) {
+            c.gtk_widget_set_visible(v.tab_area, @intFromBool(in_title));
+            c.gtk_widget_set_visible(v.title_label, @intFromBool(!in_title));
+        }
+        if (in_title) c.gtk_widget_queue_draw(v.tab_area);
     }
 
     // ── rendering cache ─────────────────────────────────────────────────
@@ -1345,7 +1365,17 @@ pub const Viewer = struct {
     }
 
     fn stripTop(v: *Viewer) f64 {
-        return if (v.tabs.items.len > 1) tab_h else 0;
+        return v.tabBarH();
+    }
+
+    /// Tabs go into the title bar instead of a row of their own.
+    fn tabsInTitlebar(v: *Viewer) bool {
+        return v.cfg.settings.tabs_in_titlebar and v.tabs.items.len > 1;
+    }
+
+    /// Height of the tab row on the canvas.
+    fn tabBarH(v: *Viewer) f64 {
+        return if (v.tabs.items.len > 1 and !v.cfg.settings.tabs_in_titlebar) tab_h else 0;
     }
 
     // ── keyboard ────────────────────────────────────────────────────────
@@ -2500,7 +2530,7 @@ pub const Viewer = struct {
         // Panes paint over this; the gaps between them stay as dividers.
         setColor(cr, theme.gutter, 1);
         c.cairo_paint(cr);
-        if (v.tabs.items.len > 1) v.drawTabs(cr, w);
+        if (v.tabBarH() > 0) v.drawTabs(cr, w, tab_h, true);
         v.thumb_want = .{ .{}, .{} };
         if (v.strip) v.drawStrip(cr, v.stripTop(), vh - v.stripTop());
         v.drawNode(cr, v.tab().root);
@@ -2594,23 +2624,27 @@ pub const Viewer = struct {
         return if (i < v.tabs.items.len) i else null;
     }
 
-    fn drawTabs(v: *Viewer, cr: *c.cairo_t, w: f64) void {
-        setColor(cr, theme.panel, 1);
-        c.cairo_rectangle(cr, 0, 0, w, tab_h - 1);
-        c.cairo_fill(cr);
-        setColor(cr, theme.border, 1);
-        c.cairo_rectangle(cr, 0, tab_h - 1, w, 1);
-        c.cairo_fill(cr);
+    /// Tabs in a row of height `h`; `own_row` paints the row background (the
+    /// title bar paints its own).
+    fn drawTabs(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64, own_row: bool) void {
+        if (own_row) {
+            setColor(cr, theme.panel, 1);
+            c.cairo_rectangle(cr, 0, 0, w, h - 1);
+            c.cairo_fill(cr);
+            setColor(cr, theme.border, 1);
+            c.cairo_rectangle(cr, 0, h - 1, w, 1);
+            c.cairo_fill(cr);
+        }
         const tw = v.tabWidth(w);
-        const mid = tab_h / 2 - 0.5;
+        const mid = h / 2 - 0.5;
         for (v.tabs.items, 0..) |t, i| {
             const x = 6 + @as(f64, @floatFromInt(i)) * tw;
             const active = i == v.tab_idx;
             if (active) {
-                roundRect(cr, x + 2, 5, tw - 4, tab_h - 11, 7);
+                roundRect(cr, x + 2, 5, tw - 4, h - 11, 7);
                 setColor(cr, theme.panel_hi, 1);
                 c.cairo_fill(cr);
-                roundRect(cr, x + 14, tab_h - 4, tw - 28, 2, 1);
+                roundRect(cr, x + 14, h - 4, tw - 28, 2, 1);
                 setColor(cr, theme.accent, 1);
                 c.cairo_fill(cr);
             }
@@ -3597,6 +3631,19 @@ fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: c.
     from(data).draw(cr.?, @floatFromInt(w), @floatFromInt(h));
 }
 
+fn onDrawTabs(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: c.gpointer) callconv(.c) void {
+    from(data).drawTabs(cr.?, @floatFromInt(w), @floatFromInt(h), false);
+}
+
+/// A press on a tab in the title bar selects it; elsewhere the title bar
+/// keeps dragging the window.
+fn onTabPress(gesture: ?*anyopaque, _: c_int, x: f64, _: f64, data: c.gpointer) callconv(.c) void {
+    const v = from(data);
+    const i = v.tabAt(x, @floatFromInt(c.gtk_widget_get_width(v.tab_area))) orelse return;
+    _ = c.gtk_gesture_set_state(@ptrCast(gesture), c.GTK_EVENT_SEQUENCE_CLAIMED);
+    v.selectTab(i);
+}
+
 fn onKey(_: ?*anyopaque, keyval: c.guint, _: c.guint, state: c.GdkModifierType, data: c.gpointer) callconv(.c) c.gboolean {
     return @intFromBool(from(data).handleKey(keyval, state));
 }
@@ -3758,7 +3805,7 @@ fn onCloseRequest(_: ?*anyopaque, data: c.gpointer) callconv(.c) c.gboolean {
 fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     if (v.sel_drag) return;
-    if (v.tabs.items.len > 1 and y < tab_h) {
+    if (y < v.tabBarH()) {
         if (v.tabAt(x, @floatFromInt(c.gtk_widget_get_width(v.area)))) |i| v.selectTab(i);
         return;
     }
