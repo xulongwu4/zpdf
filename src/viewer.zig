@@ -99,7 +99,7 @@ const PagePoint = struct { page: usize, x: f64, y: f64 };
 /// What the note prompt writes to when it is submitted.
 const NoteTarget = union(enum) {
     none,
-    markup: struct { sel: Sel, kind: docmod.MarkupKind },
+    markup: struct { sel: Sel, kind: docmod.MarkupKind, color: ?[3]u8 = null },
     sticky: PagePoint,
     free_text: PagePoint,
     edit: Edit,
@@ -2121,21 +2121,28 @@ pub const Viewer = struct {
             v.vcount = @min(v.vcount * 10 + (ch - '0'), 9999);
             return;
         }
-        const n = @max(1, v.vcount);
+        const count = v.vcount;
+        const n = @max(1, count);
         v.vcount = 0;
         switch (ch) {
+            'm', 'u', 's', 'c' => {
+                // A count picks a palette color: 2m is a highlight in color 2.
+                const color = v.paletteColor(count) orelse return;
+                switch (ch) {
+                    'm' => v.createMarkup(v.sel, .highlight, color, ""),
+                    'u' => v.createMarkup(v.sel, .underline, color, ""),
+                    's' => v.createMarkup(v.sel, .strikeout, color, ""),
+                    else => {
+                        v.note = .{ .markup = .{ .sel = v.sel, .kind = .highlight, .color = color } };
+                        v.beginLine(.note);
+                    },
+                }
+            },
             'h', 'l', 'j', 'k', 'w', 'b', 'e', '0', '^', '$', 'g', 'G' => {
                 for (0..n) |_| v.sel.cursor = motion(pt, v.sel.cursor, ch);
                 v.revealCursor();
             },
             'o' => std.mem.swap(usize, &v.sel.anchor, &v.sel.cursor),
-            'm' => v.createMarkup(v.sel, .highlight, ""),
-            'u' => v.createMarkup(v.sel, .underline, ""),
-            's' => v.createMarkup(v.sel, .strikeout, ""),
-            'c' => {
-                v.note = .{ .markup = .{ .sel = v.sel, .kind = .highlight } };
-                v.beginLine(.note);
-            },
             't' => {
                 const r = pt.chars[v.sel.cursor].rect;
                 v.note = .{ .sticky = .{ .page = v.sel.page, .x = r.x + r.w, .y = r.y - 16 } };
@@ -2230,14 +2237,41 @@ pub const Viewer = struct {
         v.queueDraw();
     }
 
-    fn createMarkup(v: *Viewer, sel: Sel, kind: docmod.MarkupKind, contents: []const u8) void {
+    /// Palette color `count` (1-based); null for no count, which means the
+    /// kind's default. `?[3]u8` wrapped: the outer null is an error (toasted).
+    fn paletteColor(v: *Viewer, count: usize) ??[3]u8 {
+        if (count == 0) return @as(?[3]u8, null);
+        const pal = v.cfg.settings.palette();
+        if (count > pal.len) {
+            v.toast("No color {d}: the palette has {d}", .{ count, pal.len });
+            return null;
+        }
+        return @as(?[3]u8, pal[count - 1]);
+    }
+
+    /// Panel digits: recolors the selected annotation with palette color `k`.
+    fn recolorAnnot(v: *Viewer, l: *Loaded, ref: AnnotRef, k: usize) void {
+        const pal = v.cfg.settings.palette();
+        if (k == 0 or k > pal.len) return v.toast("No color {d}: the palette has {d}", .{ k, pal.len });
+        const a = v.annotAt(l, ref) orelse return;
+        const rgb = pal[k - 1];
+        if (a.kind == .free_text) {
+            var st = a.style orelse docmod.TextStyle{};
+            st.color = rgb;
+            l.buf.doc.updateFreeText(a.*, st, a.contents);
+        } else l.buf.doc.setAnnotColor(a.*, rgb);
+        v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
+        v.toast("Color {d}", .{k});
+    }
+
+    fn createMarkup(v: *Viewer, sel: Sel, kind: docmod.MarkupKind, color: ?[3]u8, contents: []const u8) void {
         const l = v.doc() orelse return;
         v.mode = .normal;
         const pt = v.pageText(l, sel.page) orelse return;
         var rects: std.ArrayList(L.Rect) = .empty;
         defer rects.deinit(v.gpa);
         pt.selectionRects(v.gpa, sel.anchor, sel.cursor, &rects) catch return;
-        const obj = l.buf.doc.addMarkup(sel.page, kind, rects.items, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
+        const obj = l.buf.doc.addMarkup(sel.page, kind, rects.items, color, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
         v.annotChanged(l, sel.page, v.storeNew(l.buf, sel.page, obj));
         const word: []const u8 = switch (kind) {
             .highlight => if (contents.len > 0) "Comment" else "Highlight",
@@ -2289,7 +2323,7 @@ pub const Viewer = struct {
         const s = std.mem.trim(u8, raw, " \t");
         switch (target) {
             .none => {},
-            .markup => |m| v.createMarkup(m.sel, m.kind, s),
+            .markup => |m| v.createMarkup(m.sel, m.kind, m.color, s),
             .sticky => |p| {
                 if (s.len == 0) return v.toast("Empty note discarded", .{});
                 const obj = l.buf.doc.addNote(p.page, p.x, p.y, s) catch return v.toast("Cannot add the note", .{});
@@ -2393,6 +2427,7 @@ pub const Viewer = struct {
                 return;
             },
             'q', 'A' => return v.closeAnnots(),
+            '1'...'9' => return v.recolorAnnot(l, v.annot_list.items[sel], key.char - '0'),
             else => {},
         }
         v.annot_sel = @min(next, n - 1);
@@ -3758,6 +3793,7 @@ pub const Viewer = struct {
         .{ "v", "select text (or drag)" },
         .{ ";", "select from a word by hint" },
         .{ "m  u  s", "highlight / underline / strike" },
+        .{ "2m  3u  4s", "… in palette color 2, 3, 4" },
         .{ "c  t  T  y", "comment / note / text / copy" },
         .{ "A", "annotations: e edit, m move" },
         .{ "D", "draw: pen, line, arrow, shapes" },
@@ -3929,8 +3965,8 @@ pub const Viewer = struct {
         if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move or v.mode == .draw) {
             const tip: []const u8 = switch (v.mode) {
                 .outline => "j k move   \u{21b5} open   esc close",
-                .visual => "; word   m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
-                .annots => "j k select   \u{21b5} go   e edit   m move   d delete   esc back",
+                .visual => "; word   [n]m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
+                .annots => "j k select   \u{21b5} go   e edit   m move   1-9 color   d delete   esc back",
                 .move => "h j k l nudge   H J K L faster   \u{21b5} done   esc cancel",
                 .draw => "p l a r e x tool   c color   + - width   f fill   u undo   esc",
                 else => "type a label   esc cancel",

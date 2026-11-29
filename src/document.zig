@@ -694,7 +694,9 @@ pub const Document = struct {
 
     /// Adds a text-markup annotation over `rects` (top-left points, one per
     /// line). The caller owns the returned reference.
-    pub fn addMarkup(self: *Document, i: usize, kind: MarkupKind, rects: []const layout.Rect, contents: []const u8) !*c.PopplerAnnot {
+    /// Adds a text markup over `rects` (top-left points) in `color`, or the
+    /// kind's default color when null. The caller owns the returned reference.
+    pub fn addMarkup(self: *Document, i: usize, kind: MarkupKind, rects: []const layout.Rect, color: ?[3]u8, contents: []const u8) !*c.PopplerAnnot {
         if (rects.len == 0) return error.EmptySelection;
         const h = self.sizes[i].h;
         const quads = c.g_array_sized_new(0, 0, @sizeOf(c.PopplerQuadrilateral), @intCast(rects.len));
@@ -724,7 +726,7 @@ pub const Document = struct {
             .underline => c.poppler_annot_text_markup_new_underline(self.doc, &area, quads),
             .strikeout => c.poppler_annot_text_markup_new_strikeout(self.doc, &area, quads),
         } orelse return error.AnnotFailed;
-        setCommon(obj, switch (kind) {
+        setCommon(obj, color orelse switch (kind) {
             .highlight => settings.highlight_color,
             .underline => settings.underline_color,
             .strikeout => settings.strikeout_color,
@@ -861,6 +863,18 @@ pub const Document = struct {
     }
 
     /// Restyles and rewrites free text, keeping its top-left corner.
+    /// Recolors a markup, note or drawing; a filled shape's fill follows as a
+    /// light tint. Free text is recolored through `updateFreeText`.
+    pub fn setAnnotColor(_: *Document, a: Annot, rgb: [3]u8) void {
+        var pc = toPopplerColor(rgb);
+        c.poppler_annot_set_color(a.obj, &pc);
+        if (a.kind == .shape and interiorColor(a.obj) != null) {
+            var t: [3]u8 = undefined;
+            for (rgb, &t) |ch, *o| o.* = ch + @as(u8, @intFromFloat(@as(f64, @floatFromInt(255 - ch)) * 0.7));
+            setInterior(a.obj, t);
+        }
+    }
+
     pub fn updateFreeText(self: *Document, a: Annot, st: TextStyle, text: []const u8) void {
         applyStyle(a.obj, st);
         setContentsRaw(a.obj, text);

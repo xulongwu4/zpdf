@@ -112,14 +112,16 @@ Then:
 | `u` | underline |
 | `s` | strike out |
 | `c` | highlight with a comment |
+| `2m` `3u` `4s` `2c` | the same in palette color 2, 3, 4 … (see `highlight-palette`) |
 | `t` | sticky note with a comment |
 | `T` | free text below the cursor |
 | `y` or `^c` | copy the text |
 | Esc, `v` | leave visual mode |
 
 In the annotation list (`A`): `j` `k` move and preview, Enter jumps, `e` or `c` edits the comment
-(or the text of a text box), `d` or `x` deletes, `m` moves a text box or note, Esc returns to where
-you were. Hover an annotation to see its comment.
+(or the text of a text box), `1`–`9` recolor the selection with that palette color, `d` or `x`
+deletes, `m` moves a text box or note, Esc returns to where you were. Hover an annotation to see
+its comment.
 
 ### Free text
 
@@ -233,6 +235,7 @@ off.
 | `draw-color` | a color: the starting pen color in draw mode | `red` |
 | `draw-width` | 0.5–20 (pt): the starting pen width | 2 |
 | `highlight-color`, `underline-color`, `strikeout-color`, `note-color` | a color | yellow, blue, red, yellow |
+| `highlight-palette` | 1–9 colors separated by commas: the colors picked by a count (`2m`) or by `1`–`9` in the annotation list | `yellow,#7ee08a,#7cc4ff,#ff8fc8,#ffad5c,#b9a0ff,#ff6b6b,#b0b0b8` |
 | `author` | text written as the annotation author | your user name |
 | `recolor` | boolean: start with dark pages | off |
 | `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |

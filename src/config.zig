@@ -37,6 +37,25 @@ pub const color_names = [_]NamedColor{
     .{ .name = "gray", .rgb = .{ 0x80, 0x80, 0x80 } },
 };
 
+/// Markup palette: `2m` in visual mode highlights in color 2.
+pub const palette_max = 9;
+pub const default_palette = [_][3]u8{
+    .{ 0xff, 0xd8, 0x4d }, // yellow
+    .{ 0x7e, 0xe0, 0x8a }, // green
+    .{ 0x7c, 0xc4, 0xff }, // blue
+    .{ 0xff, 0x8f, 0xc8 }, // pink
+    .{ 0xff, 0xad, 0x5c }, // orange
+    .{ 0xb9, 0xa0, 0xff }, // purple
+    .{ 0xff, 0x6b, 0x6b }, // red
+    .{ 0xb0, 0xb0, 0xb8 }, // gray
+};
+
+const palette_init = blk: {
+    var p: [palette_max][3]u8 = @splat(.{ 0, 0, 0 });
+    for (default_palette, 0..) |rgb, i| p[i] = rgb;
+    break :blk p;
+};
+
 pub const text_size_min: f64 = 6;
 pub const text_size_max: f64 = 72;
 pub const draw_width_min: f64 = 0.5;
@@ -56,6 +75,8 @@ pub const Settings = struct {
     underline_color: [3]u8 = .{ 0x3d, 0x8b, 0xfd },
     strikeout_color: [3]u8 = .{ 0xe5, 0x48, 0x4d },
     note_color: [3]u8 = .{ 0xff, 0xd8, 0x4d },
+    palette_buf: [palette_max][3]u8 = palette_init,
+    palette_len: usize = default_palette.len,
     /// Dark-mode colors, named as in zathura: `recolor-lightcolor` replaces
     /// white (the paper), `recolor-darkcolor` replaces black (the ink).
     recolor_lightcolor: [3]u8 = .{ 0x1b, 0x1b, 0x21 },
@@ -65,6 +86,10 @@ pub const Settings = struct {
     draw_width: f64 = 2,
     author_buf: [128]u8 = undefined,
     author_len: usize = 0,
+
+    pub fn palette(s: *const Settings) []const [3]u8 {
+        return s.palette_buf[0..s.palette_len];
+    }
 
     /// Empty means the account's name.
     pub fn author(s: *const Settings) []const u8 {
@@ -86,6 +111,7 @@ pub const Option = enum {
     underline_color,
     strikeout_color,
     note_color,
+    highlight_palette,
     recolor_lightcolor,
     recolor_darkcolor,
     draw_color,
@@ -226,6 +252,19 @@ pub const Config = struct {
                     else => st.note_color = rgb,
                 }
             },
+            .highlight_palette => {
+                var buf: [palette_max][3]u8 = undefined;
+                var n: usize = 0;
+                var it = std.mem.tokenizeAny(u8, value, ", \t");
+                while (it.next()) |item| {
+                    if (n == palette_max) return .{ .err = "At most 9 colors" };
+                    buf[n] = parseColor(item) orelse return .{ .err = "Expected colors separated by commas" };
+                    n += 1;
+                }
+                if (n == 0) return .{ .err = "Expected at least one color" };
+                @memcpy(st.palette_buf[0..n], buf[0..n]);
+                st.palette_len = n;
+            },
             .author => {
                 const name = unquote(value);
                 if (name.len > st.author_buf.len) return .{ .err = "Name too long" };
@@ -264,6 +303,10 @@ pub const Config = struct {
             .underline_color => writeColor(w, st.underline_color),
             .strikeout_color => writeColor(w, st.strikeout_color),
             .note_color => writeColor(w, st.note_color),
+            .highlight_palette => for (st.palette(), 0..) |rgb, i| {
+                if (i > 0) try w.writeAll(",");
+                try writeColor(w, rgb);
+            },
             .recolor_lightcolor => writeColor(w, st.recolor_lightcolor),
             .recolor_darkcolor => writeColor(w, st.recolor_darkcolor),
             .draw_color => writeColor(w, st.draw_color),
@@ -457,6 +500,21 @@ test "set options" {
     try t.expectEqual(Zoom.page, cfg.settings.zoom);
     _ = cfg.apply("set author \"Ada Lovelace\"");
     try t.expectEqualStrings("Ada Lovelace", cfg.settings.author());
+}
+
+test "highlight palette" {
+    var cfg: Config = .{};
+    try t.expectEqual(@as(usize, 8), cfg.settings.palette().len);
+    try t.expectEqual(Effect{ .set = .highlight_palette }, cfg.apply("set highlight-palette yellow, #a6e3a1 blue"));
+    try t.expectEqual(@as(usize, 3), cfg.settings.palette().len);
+    try t.expectEqual([3]u8{ 0xa6, 0xe3, 0xa1 }, cfg.settings.palette()[1]);
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    cfg.format(.highlight_palette, &w);
+    try t.expectEqualStrings("highlight-palette=yellow,#a6e3a1,blue", w.buffered());
+    try t.expect(cfg.apply("set highlight-palette red,nope") == .err);
+    try t.expect(cfg.apply("set highlight-palette 1,2,3,4,5,6,7,8,9,10") == .err);
+    try t.expectEqual(@as(usize, 3), cfg.settings.palette().len);
 }
 
 test "bool options" {
