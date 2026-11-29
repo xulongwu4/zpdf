@@ -24,11 +24,13 @@ pub const hint = hex(0xf5c86b);
 pub const hint_fg = hex(0x16161a);
 
 
-pub const font_ui = "Inter, Cantarell, sans-serif 10";
-pub const font_ui_bold = "Inter, Cantarell, sans-serif Semi-Bold 10";
-pub const font_title = "Inter, Cantarell, sans-serif Semi-Bold 13";
-pub const font_hero = "Inter, Cantarell, sans-serif Light 28";
-pub const font_mono = "JetBrains Mono, DejaVu Sans Mono, monospace 9.5";
+// The interface text uses the desktop's interface font (GTK's
+// gtk-font-name) at these sizes, in points; code and labels use the
+// system monospace font.
+pub const size_ui = 10;
+pub const size_title = 13;
+pub const size_hero = 28;
+pub const font_mono = "monospace 9.5";
 
 pub const css =
     \\window, window.background {
@@ -42,7 +44,6 @@ pub const css =
     \\  box-shadow: none;
     \\}
     \\.zp-title {
-    \\  font-family: Inter, Cantarell, sans-serif;
     \\  font-size: 9.5pt;
     \\  font-weight: 500;
     \\  color: #7a7a86;

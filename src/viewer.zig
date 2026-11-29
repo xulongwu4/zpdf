@@ -424,10 +424,10 @@ pub const Viewer = struct {
             .area = area,
             .title_label = label,
             .tab_area = tab_area,
-            .f_ui = c.pango_font_description_from_string(theme.font_ui),
-            .f_bold = c.pango_font_description_from_string(theme.font_ui_bold),
-            .f_title = c.pango_font_description_from_string(theme.font_title),
-            .f_hero = c.pango_font_description_from_string(theme.font_hero),
+            .f_ui = uiFont(c.PANGO_WEIGHT_NORMAL, theme.size_ui),
+            .f_bold = uiFont(c.PANGO_WEIGHT_SEMIBOLD, theme.size_ui),
+            .f_title = uiFont(c.PANGO_WEIGHT_SEMIBOLD, theme.size_title),
+            .f_hero = uiFont(c.PANGO_WEIGHT_LIGHT, theme.size_hero),
             .f_mono = c.pango_font_description_from_string(theme.font_mono),
             .f_num = numFont(),
         };
@@ -4494,9 +4494,26 @@ fn wrapLayout(cr: *c.cairo_t, s: []const u8, font: ?*c.PangoFontDescription, w: 
     return lay;
 }
 
-/// `theme.font_ui` with tabular (equal-width) digits.
+/// The desktop's interface font family at `weight` and `size` points.
+/// GTK's gtk-font-name follows the desktop setting (GNOME's font-name);
+/// without one, fontconfig's sans-serif is used.
+fn uiFont(weight: c.PangoWeight, size: f64) ?*c.PangoFontDescription {
+    const d = c.pango_font_description_new() orelse return null;
+    var name: [*c]u8 = null;
+    if (c.gtk_settings_get_default()) |st| c.g_object_get(@ptrCast(st), "gtk-font-name", &name, @as(?*anyopaque, null));
+    defer c.g_free(name);
+    const sys = if (name != null) c.pango_font_description_from_string(name) else null;
+    defer if (sys) |f| c.pango_font_description_free(f);
+    const family: [*c]const u8 = if (sys) |f| (c.pango_font_description_get_family(f) orelse "sans-serif") else "sans-serif";
+    c.pango_font_description_set_family(d, family);
+    c.pango_font_description_set_weight(d, weight);
+    c.pango_font_description_set_size(d, @intFromFloat(size * c.PANGO_SCALE));
+    return d;
+}
+
+/// The interface font with tabular (equal-width) digits.
 fn numFont() ?*c.PangoFontDescription {
-    const f = c.pango_font_description_from_string(theme.font_ui);
+    const f = uiFont(c.PANGO_WEIGHT_NORMAL, theme.size_ui);
     if (f) |d| c.pango_font_description_set_features(d, "tnum");
     return f;
 }
