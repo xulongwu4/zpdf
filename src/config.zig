@@ -54,6 +54,10 @@ pub const Settings = struct {
     underline_color: [3]u8 = .{ 0x3d, 0x8b, 0xfd },
     strikeout_color: [3]u8 = .{ 0xe5, 0x48, 0x4d },
     note_color: [3]u8 = .{ 0xff, 0xd8, 0x4d },
+    /// Dark-mode colors, named as in zathura: `recolor-lightcolor` replaces
+    /// white (the paper), `recolor-darkcolor` replaces black (the ink).
+    recolor_lightcolor: [3]u8 = .{ 0x1b, 0x1b, 0x21 },
+    recolor_darkcolor: [3]u8 = .{ 0xd6, 0xd6, 0xde },
     author_buf: [128]u8 = undefined,
     author_len: usize = 0,
 
@@ -77,6 +81,8 @@ pub const Option = enum {
     underline_color,
     strikeout_color,
     note_color,
+    recolor_lightcolor,
+    recolor_darkcolor,
     author,
 
     pub fn name(o: Option) []const u8 {
@@ -195,13 +201,15 @@ pub const Config = struct {
                 if (n < 10 or n > 800) return .{ .err = "Zoom must be 10% to 800%" };
                 break :blk .{ .pct = n };
             },
-            .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color => {
+            .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color, .recolor_lightcolor, .recolor_darkcolor => {
                 const rgb = parseColor(value) orelse return .{ .err = "Expected a color name or #rrggbb" };
                 switch (o) {
                     .text_color => st.text_color = rgb,
                     .highlight_color => st.highlight_color = rgb,
                     .underline_color => st.underline_color = rgb,
                     .strikeout_color => st.strikeout_color = rgb,
+                    .recolor_lightcolor => st.recolor_lightcolor = rgb,
+                    .recolor_darkcolor => st.recolor_darkcolor = rgb,
                     else => st.note_color = rgb,
                 }
             },
@@ -242,6 +250,8 @@ pub const Config = struct {
             .underline_color => writeColor(w, st.underline_color),
             .strikeout_color => writeColor(w, st.strikeout_color),
             .note_color => writeColor(w, st.note_color),
+            .recolor_lightcolor => writeColor(w, st.recolor_lightcolor),
+            .recolor_darkcolor => writeColor(w, st.recolor_darkcolor),
             .author => w.writeAll(st.author()),
         };
     }
@@ -415,6 +425,10 @@ test "set options" {
     try t.expectEqual(text_colors[1], cfg.settings.text_color);
     _ = cfg.apply("set highlight-color #abc");
     try t.expectEqual([3]u8{ 0xaa, 0xbb, 0xcc }, cfg.settings.highlight_color);
+    try t.expectEqual(Effect{ .set = .recolor_lightcolor }, cfg.apply("set recolor-lightcolor #102030"));
+    try t.expectEqual([3]u8{ 0x10, 0x20, 0x30 }, cfg.settings.recolor_lightcolor);
+    _ = cfg.apply("set recolor-darkcolor white");
+    try t.expectEqual([3]u8{ 0xff, 0xff, 0xff }, cfg.settings.recolor_darkcolor);
     _ = cfg.apply("set text-font serif");
     try t.expectEqual(@as(usize, 2), cfg.settings.text_font);
     _ = cfg.apply("set zoom 150%");

@@ -385,7 +385,7 @@ pub const Document = struct {
             const data = c.cairo_image_surface_get_data(surf);
             const uw: usize = @intCast(w);
             const uh: usize = @intCast(h);
-            recolor.apply(data[0 .. stride * uh], stride, uw, uh, @import("theme.zig").recolor_dark, @import("theme.zig").recolor_light);
+            recolor.apply(data[0 .. stride * uh], stride, uw, uh, settings.recolor_lightcolor, settings.recolor_darkcolor);
             c.cairo_surface_mark_dirty(surf);
         }
         return surf;

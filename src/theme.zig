@@ -23,9 +23,6 @@ pub const match = hex(0xf5c86b);
 pub const hint = hex(0xf5c86b);
 pub const hint_fg = hex(0x16161a);
 
-/// Page colors used when recoloring (dark-mode pages).
-pub const recolor_dark = [3]u8{ 0x1b, 0x1b, 0x21 };
-pub const recolor_light = [3]u8{ 0xd6, 0xd6, 0xde };
 
 pub const font_ui = "Inter, Cantarell, sans-serif 10";
 pub const font_ui_bold = "Inter, Cantarell, sans-serif Semi-Bold 10";

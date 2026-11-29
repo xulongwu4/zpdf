@@ -481,12 +481,26 @@ pub const Viewer = struct {
                     .text_size => v.text_style.size = st.text_size,
                     .text_color => v.text_style.color = st.text_color,
                     .recolor => v.dark = st.recolor,
+                    .recolor_lightcolor, .recolor_darkcolor => v.dropDarkRenders(),
                     else => {},
                 }
                 v.showOption(o);
                 v.queueDraw();
             },
         }
+    }
+
+    /// Marks every recolored page and thumbnail for re-rendering.
+    fn dropDarkRenders(v: *Viewer) void {
+        for (v.panes.items) |q| if (q.loaded) |ql| {
+            for (ql.cache) |*slot| if (slot.*) |*e| if (e.dark) {
+                e.scale = 0;
+            };
+            for (ql.buf.thumbs) |*slot| if (slot.*) |*e| if (e.dark) {
+                e.scale = 0;
+            };
+        };
+        v.scheduleRender();
     }
 
     fn showOption(v: *Viewer, o: config.Option) void {
@@ -2862,7 +2876,7 @@ pub const Viewer = struct {
                 c.gtk_snapshot_pop(s);
                 if (v.stale(l, i)) need_render = true;
             } else {
-                if (v.dark) fillRgb8(s, theme.recolor_dark, x, y, r.w, r.h) else fillRgba(s, 1, 1, 1, 1, x, y, r.w, r.h);
+                if (v.dark) fillRgb8(s, v.cfg.settings.recolor_lightcolor, x, y, r.w, r.h) else fillRgba(s, 1, 1, 1, 1, x, y, r.w, r.h);
                 need_render = true;
             }
 
@@ -3008,7 +3022,7 @@ pub const Viewer = struct {
         if (tp.old) |o| {
             // Hide the saved version while it is being edited.
             c.cairo_rectangle(cr, x + o.x * ppu, y + o.y * ppu, o.w * ppu, o.h * ppu);
-            if (v.dark) setRgb8(cr, theme.recolor_dark) else c.cairo_set_source_rgb(cr, 1, 1, 1);
+            if (v.dark) setRgb8(cr, v.cfg.settings.recolor_lightcolor) else c.cairo_set_source_rgb(cr, 1, 1, 1);
             c.cairo_fill(cr);
         }
         const fd = st.pangoFont(ppu) orelse return;
@@ -3268,7 +3282,7 @@ pub const Viewer = struct {
             out.add(t, r, th * k);
         } else {
             c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
-            if (v.dark) setRgb8(cr, theme.recolor_dark) else c.cairo_set_source_rgb(cr, 1, 1, 1);
+            if (v.dark) setRgb8(cr, v.cfg.settings.recolor_lightcolor) else c.cairo_set_source_rgb(cr, 1, 1, 1);
             c.cairo_fill(cr);
         }
         if (selected or current) {

@@ -182,8 +182,10 @@ set text-size 14
 set text-color blue
 set highlight-color #a6e3a1
 set author "Jane Doe"
-# Start with dark pages.
+# Start with dark pages: light text on a dark paper.
 set recolor
+set recolor-lightcolor #1e1e2e
+set recolor-darkcolor #cdd6f4
 set zoom 120%
 set nosmooth-scroll
 
@@ -207,6 +209,8 @@ off.
 | `highlight-color`, `underline-color`, `strikeout-color`, `note-color` | a color | yellow, blue, red, yellow |
 | `author` | text written as the annotation author | your user name |
 | `recolor` | boolean: start with dark pages | off |
+| `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |
+| `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#d6d6de` |
 | `zoom` | `width`, `page` or a percentage such as `120%` | `width` |
 | `smooth-scroll` | boolean | on |
 | `tabs-in-titlebar` | boolean: with several tabs, show them in the title bar instead of in a row below it | off |
