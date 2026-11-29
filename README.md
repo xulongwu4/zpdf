@@ -112,9 +112,27 @@ To move a text box or note, press `m` on it in the list. Then `h` `j` `k` `l` mo
 `H` `J` `K` `L` 20 pt (counts work), Enter keeps the move and Esc cancels it. You can also drag it
 with the mouse.
 
-Annotations are written into the PDF with `:w` (or `:w <path>` for a copy). A dot after the file
-name in the status bar and in the tab means there are unsaved changes. Closing the last pane of a
-changed file, `o`, `R` and closing the window warn once; repeat the command or add `!` to discard.
+### Saving
+
+Annotations you make in zpdf are saved automatically to a local store. Nothing is written into the
+PDF until you run `:w`.
+
+- The store keeps one JSON file per document in `$XDG_DATA_HOME/zpdf/annotations/` (usually
+  `~/.local/share/zpdf/annotations/`). The file is named after the SHA-256 hash of the PDF's
+  contents, so the annotations follow the document when you move, rename or copy it.
+- Each new highlight, underline, strikeout, note or text box, and each later edit, move or deletion
+  of it, updates the store at once. You can quit at any time without losing them.
+- A hollow ring after the file name in the status bar means the document has annotations in the
+  store that are not yet in the PDF.
+- `:w` writes all annotations into the PDF and then removes the store entry, since the annotations
+  are now part of the file. `:w <path>` writes a copy and keeps the store entry.
+- If the PDF's contents change (for example, another program saves it), its hash changes and the
+  stored annotations no longer load for it.
+
+Annotations that were already in the PDF are not stored. Editing, moving or deleting them changes
+the PDF itself, so it needs `:w`. A filled dot after the file name (and in the tab) means there
+are such unsaved changes. Closing the last pane of a changed file, `o`, `R` and closing the
+window warn once; repeat the command or add `!` to discard.
 
 ## Configuration
 
@@ -184,7 +202,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 | `:zoom 150`, `:zoom width`, `:fit page` | zoom |
 | `:dark`, `:toc`, `:fs`, `:annots`, `:help` | toggles and panels |
 | `:reload`, `:reload!` | reload the file |
-| `:w [path]`, `:wq`, `:x` | save annotations (and close the pane) |
+| `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane) |
 | `:q`, `:q!` | close the pane; quits after the last one |
 | `:qa`, `:qa!` | quit |
 | `:sp [path]`, `:vs [path]` | split, optionally opening another file |
@@ -204,6 +222,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |
+| `src/store.zig` | annotation store: JSON format, content hash, file paths |
 | `src/recolor.zig` | dark-mode pixel recolor |
 | `src/hints.zig` | link hint labels |
 | `src/theme.zig` | colors, fonts, CSS |

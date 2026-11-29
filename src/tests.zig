@@ -5,4 +5,5 @@ test {
     _ = @import("hints.zig");
     _ = @import("text.zig");
     _ = @import("config.zig");
+    _ = @import("store.zig");
 }

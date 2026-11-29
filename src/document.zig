@@ -6,6 +6,7 @@ const layout = @import("layout.zig");
 const recolor = @import("recolor.zig");
 const text_mod = @import("text.zig");
 const config = @import("config.zig");
+const store = @import("store.zig");
 
 const default_settings: config.Settings = .{};
 /// User settings (colors, author, free-text fonts); the viewer points this
@@ -105,6 +106,12 @@ fn annotKind(t: c_uint) ?AnnotKind {
         c.POPPLER_ANNOT_CARET, c.POPPLER_ANNOT_FILE_ATTACHMENT, c.POPPLER_ANNOT_SOUND => .other,
         else => null,
     };
+}
+
+/// Copies a g_malloc'd string (null → "") into `gpa` and frees it.
+fn dupeOwned(gpa: std.mem.Allocator, s: [*c]u8) ![]u8 {
+    defer c.g_free(s);
+    return gpa.dupe(u8, if (s != null) std.mem.span(s) else "");
 }
 
 fn dupeTrimmed(gpa: std.mem.Allocator, s: [*c]u8) ![:0]u8 {
@@ -627,8 +634,9 @@ pub const Document = struct {
         c.poppler_annot_set_contents(obj, z.ptr);
     }
 
-    /// Adds a text-markup annotation over `rects` (top-left points, one per line).
-    pub fn addMarkup(self: *Document, i: usize, kind: MarkupKind, rects: []const layout.Rect, contents: []const u8) !void {
+    /// Adds a text-markup annotation over `rects` (top-left points, one per
+    /// line). The caller owns the returned reference.
+    pub fn addMarkup(self: *Document, i: usize, kind: MarkupKind, rects: []const layout.Rect, contents: []const u8) !*c.PopplerAnnot {
         if (rects.len == 0) return error.EmptySelection;
         const h = self.sizes[i].h;
         const quads = c.g_array_sized_new(0, 0, @sizeOf(c.PopplerQuadrilateral), @intCast(rects.len));
@@ -658,27 +666,28 @@ pub const Document = struct {
             .underline => c.poppler_annot_text_markup_new_underline(self.doc, &area, quads),
             .strikeout => c.poppler_annot_text_markup_new_strikeout(self.doc, &area, quads),
         } orelse return error.AnnotFailed;
-        defer c.g_object_unref(obj);
         setCommon(obj, switch (kind) {
             .highlight => settings.highlight_color,
             .underline => settings.underline_color,
             .strikeout => settings.strikeout_color,
         }, contents);
         c.poppler_page_add_annot(self.pages[i], obj);
+        return obj;
     }
 
-    /// Adds a sticky note whose icon's top-left corner is at (x, y) in top-left points.
-    pub fn addNote(self: *Document, i: usize, x: f64, y: f64, contents: []const u8) !void {
+    /// Adds a sticky note whose icon's top-left corner is at (x, y) in top-left
+    /// points. The caller owns the returned reference.
+    pub fn addNote(self: *Document, i: usize, x: f64, y: f64, contents: []const u8) !*c.PopplerAnnot {
         const s = self.sizes[i];
         const size = 20.0;
         const nx = std.math.clamp(x, 0, @max(0, s.w - size));
         const ny = std.math.clamp(y, 0, @max(0, s.h - size));
         var area: c.PopplerRectangle = .{ .x1 = nx, .y1 = s.h - ny - size, .x2 = nx + size, .y2 = s.h - ny };
         const obj: *c.PopplerAnnot = c.poppler_annot_text_new(self.doc, &area) orelse return error.AnnotFailed;
-        defer c.g_object_unref(obj);
         c.poppler_annot_text_set_icon(@ptrCast(obj), "Note");
         setCommon(obj, settings.note_color, contents);
         c.poppler_page_add_annot(self.pages[i], obj);
+        return obj;
     }
 
     /// PDF rectangle of the box with top-left (x, y) and size `sz`, kept on page `i`.
@@ -690,14 +699,15 @@ pub const Document = struct {
     }
 
     /// Adds free text whose top-left corner is at (x, y) in top-left points.
-    pub fn addFreeText(self: *Document, i: usize, x: f64, y: f64, st: TextStyle, text: []const u8) !void {
+    /// The caller owns the returned reference.
+    pub fn addFreeText(self: *Document, i: usize, x: f64, y: f64, st: TextStyle, text: []const u8) !*c.PopplerAnnot {
         var area = self.boxArea(i, x, y, textBox(st, text));
         const obj: *c.PopplerAnnot = c.poppler_annot_free_text_new(self.doc, &area) orelse return error.AnnotFailed;
-        defer c.g_object_unref(obj);
         applyStyle(obj, st);
         setContentsRaw(obj, text);
         setAuthor(obj);
         c.poppler_page_add_annot(self.pages[i], obj);
+        return obj;
     }
 
     /// Restyles and rewrites free text, keeping its top-left corner.
@@ -714,6 +724,127 @@ pub const Document = struct {
         c.poppler_annot_get_rectangle(obj, &r);
         var area = self.boxArea(i, x, y, .{ .w = @abs(r.x2 - r.x1), .h = @abs(r.y2 - r.y1) });
         c.poppler_annot_set_rectangle(obj, &area);
+    }
+
+    /// The stored form of `obj` on page `i`, or null for kinds zpdf does not
+    /// create. Strings are allocated in `arena`.
+    pub fn exportAnnot(_: *Document, arena: std.mem.Allocator, i: usize, obj: *c.PopplerAnnot) !?store.Entry {
+        const kind: store.Entry.Type = switch (c.poppler_annot_get_annot_type(obj)) {
+            c.POPPLER_ANNOT_HIGHLIGHT => .highlight,
+            c.POPPLER_ANNOT_UNDERLINE => .underline,
+            c.POPPLER_ANNOT_STRIKE_OUT => .strikeout,
+            c.POPPLER_ANNOT_TEXT => .note,
+            c.POPPLER_ANNOT_FREE_TEXT => .free_text,
+            else => return null,
+        };
+        var r: c.PopplerRectangle = undefined;
+        c.poppler_annot_get_rectangle(obj, &r);
+        var e: store.Entry = .{ .page = @intCast(i), .type = kind, .rect = .{ r.x1, r.y1, r.x2, r.y2 } };
+        if (c.poppler_annot_get_color(obj)) |pc| {
+            defer c.g_free(pc);
+            const buf = try arena.create([7]u8);
+            e.color = store.formatColor(fromPopplerColor(pc.*), buf);
+        }
+        e.contents = try dupeOwned(arena, c.poppler_annot_get_contents(obj));
+        e.author = try dupeOwned(arena, c.poppler_annot_markup_get_label(@ptrCast(obj)));
+        switch (kind) {
+            .highlight, .underline, .strikeout => {
+                const quads = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(obj));
+                defer if (quads != null) {
+                    _ = c.g_array_free(quads, 1);
+                };
+                if (quads != null) {
+                    const q: [*]c.PopplerQuadrilateral = @ptrCast(@alignCast(quads.*.data));
+                    const out = try arena.alloc([8]f64, quads.*.len);
+                    for (q[0..quads.*.len], out) |quad, *o| o.* = .{ quad.p1.x, quad.p1.y, quad.p2.x, quad.p2.y, quad.p3.x, quad.p3.y, quad.p4.x, quad.p4.y };
+                    e.quads = out;
+                }
+            },
+            .free_text => {
+                const ft: *c.PopplerAnnotFreeText = @ptrCast(obj);
+                if (c.poppler_annot_free_text_get_font_desc(ft)) |fd| {
+                    defer c.poppler_font_description_free(fd);
+                    if (fd.*.font_name != null) e.font = try arena.dupe(u8, std.mem.span(fd.*.font_name));
+                    e.weight = @intCast(fd.*.weight);
+                    if (fd.*.size_pt > 0) e.size = fd.*.size_pt;
+                }
+                if (c.poppler_annot_free_text_get_font_color(ft)) |pc| {
+                    defer c.g_free(pc);
+                    const buf = try arena.create([7]u8);
+                    e.font_color = store.formatColor(fromPopplerColor(pc.*), buf);
+                }
+            },
+            .note => {},
+        }
+        return e;
+    }
+
+    /// Recreates a stored annotation on its page. The caller owns the returned reference.
+    pub fn importAnnot(self: *Document, e: store.Entry) !*c.PopplerAnnot {
+        if (e.page >= self.pages.len) return error.NoSuchPage;
+        var area: c.PopplerRectangle = .{ .x1 = e.rect[0], .y1 = e.rect[1], .x2 = e.rect[2], .y2 = e.rect[3] };
+        const obj: *c.PopplerAnnot = switch (e.type) {
+            .highlight, .underline, .strikeout => blk: {
+                if (e.quads.len == 0) return error.NoQuads;
+                const quads = c.g_array_sized_new(0, 0, @sizeOf(c.PopplerQuadrilateral), @intCast(e.quads.len));
+                defer _ = c.g_array_free(quads, 1);
+                for (e.quads) |p| {
+                    const q: c.PopplerQuadrilateral = .{
+                        .p1 = .{ .x = p[0], .y = p[1] },
+                        .p2 = .{ .x = p[2], .y = p[3] },
+                        .p3 = .{ .x = p[4], .y = p[5] },
+                        .p4 = .{ .x = p[6], .y = p[7] },
+                    };
+                    _ = c.g_array_append_vals(quads, &q, 1);
+                }
+                break :blk switch (e.type) {
+                    .highlight => c.poppler_annot_text_markup_new_highlight(self.doc, &area, quads),
+                    .underline => c.poppler_annot_text_markup_new_underline(self.doc, &area, quads),
+                    else => c.poppler_annot_text_markup_new_strikeout(self.doc, &area, quads),
+                } orelse return error.AnnotFailed;
+            },
+            .note => blk: {
+                const o: *c.PopplerAnnot = c.poppler_annot_text_new(self.doc, &area) orelse return error.AnnotFailed;
+                c.poppler_annot_text_set_icon(@ptrCast(o), "Note");
+                break :blk o;
+            },
+            .free_text => blk: {
+                const o: *c.PopplerAnnot = c.poppler_annot_free_text_new(self.doc, &area) orelse return error.AnnotFailed;
+                const ft: *c.PopplerAnnotFreeText = @ptrCast(o);
+                var nbuf: [256]u8 = undefined;
+                const name = std.fmt.bufPrintSentinel(&nbuf, "{s}", .{if (e.font.len > 0 and e.font.len < nbuf.len) e.font else "Helvetica"}, 0) catch unreachable;
+                const fd = c.poppler_font_description_new(name.ptr);
+                defer c.poppler_font_description_free(fd);
+                fd.*.size_pt = std.math.clamp(e.size, text_size_min, text_size_max);
+                fd.*.weight = @intCast(std.math.clamp(e.weight, 100, 1000));
+                c.poppler_annot_free_text_set_font_desc(ft, fd);
+                var pc = toPopplerColor(store.parseColor(e.font_color) orelse settings.text_color);
+                c.poppler_annot_free_text_set_font_color(ft, &pc);
+                c.poppler_annot_set_border_width(o, 0);
+                break :blk o;
+            },
+        };
+        errdefer c.g_object_unref(obj);
+        if (e.type != .free_text) if (store.parseColor(e.color)) |rgb| {
+            var pc = toPopplerColor(rgb);
+            c.poppler_annot_set_color(obj, &pc);
+        };
+        if (e.contents.len > 0) setContentsRaw(obj, e.contents);
+        if (e.author.len > 0) {
+            var abuf: [256]u8 = undefined;
+            if (std.fmt.bufPrintSentinel(&abuf, "{s}", .{e.author}, 0)) |z| c.poppler_annot_markup_set_label(@ptrCast(obj), z.ptr) else |_| {}
+        } else setAuthor(obj);
+        c.poppler_page_add_annot(self.pages[e.page], obj);
+        return obj;
+    }
+
+    /// The poppler-core annotation behind `obj`. poppler-glib makes a new
+    /// wrapper object on every annotation listing, so wrapper pointers can't
+    /// identify an annotation; the core pointer (the field after the GObject
+    /// header in poppler's private `_PopplerAnnot`) can.
+    pub fn annotCore(obj: *c.PopplerAnnot) ?*anyopaque {
+        const Wrapper = extern struct { parent: c.GObject, annot: ?*anyopaque };
+        return @as(*const Wrapper, @ptrCast(@alignCast(obj))).annot;
     }
 
     pub fn removeAnnot(self: *Document, a: Annot) void {

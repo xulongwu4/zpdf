@@ -9,6 +9,7 @@ const hints = @import("hints.zig");
 const docmod = @import("document.zig");
 const pagetext = @import("text.zig");
 const config = @import("config.zig");
+const store = @import("store.zig");
 const Document = docmod.Document;
 
 const pi = std.math.pi;
@@ -79,12 +80,45 @@ const Buffer = struct {
     /// Loaded on demand per page.
     texts: []?pagetext.PageText,
     annots: []?std.ArrayList(docmod.Annot),
-    /// Annotations changed since the last save.
+    /// Changes to annotations that came from the PDF itself since the last
+    /// `:w`. They are not in the store, so closing loses them.
     dirty: bool = false,
     /// Panes showing this buffer.
     refs: usize = 0,
+    /// SHA-256 (hex) of the file when it was opened or last written: the
+    /// store key. Null when the file could not be read.
+    hash: ?[64]u8 = null,
+    /// Annotations made in zpdf and kept in the store, not yet in the PDF.
+    stored: std.ArrayList(Stored) = .empty,
+
+    const Stored = struct { page: usize, obj: *c.PopplerAnnot };
+
+    /// Whether changes to `obj` are saved to the store.
+    fn isStored(self: *const Buffer, obj: *c.PopplerAnnot) bool {
+        if (self.hash == null) return false;
+        const core = Document.annotCore(obj);
+        for (self.stored.items) |o| if (Document.annotCore(o.obj) == core) return true;
+        return false;
+    }
+
+    /// Drops `obj` from the stored set. True when it was there.
+    fn unstore(self: *Buffer, obj: *c.PopplerAnnot) bool {
+        const core = Document.annotCore(obj);
+        for (self.stored.items, 0..) |o, k| if (Document.annotCore(o.obj) == core) {
+            _ = self.stored.orderedRemove(k);
+            c.g_object_unref(o.obj);
+            return true;
+        };
+        return false;
+    }
+
+    fn clearStored(self: *Buffer, gpa: std.mem.Allocator) void {
+        for (self.stored.items) |o| c.g_object_unref(o.obj);
+        self.stored.clearAndFree(gpa);
+    }
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
+        self.clearStored(gpa);
         for (self.texts) |*t| if (t.*) |*x| x.deinit(gpa);
         gpa.free(self.texts);
         for (self.annots) |*a| if (a.*) |*list| {
@@ -453,7 +487,75 @@ pub const Viewer = struct {
         };
         @memset(annots, null);
         b.* = .{ .doc = opened, .texts = texts, .annots = annots };
+        v.loadStore(b);
         return b;
+    }
+
+    // ── sidecar store ───────────────────────────────────────────────────
+
+    /// Path of `b`'s store file, or null when its hash is unknown.
+    fn storePath(b: *const Buffer, buf: []u8) ?[:0]u8 {
+        const hex = if (b.hash) |*h| h else return null;
+        return store.filePath(buf, std.mem.span(c.g_get_user_data_dir()), hex) catch null;
+    }
+
+    /// Hashes the file and adds the annotations stored for that content.
+    fn loadStore(v: *Viewer, b: *Buffer) void {
+        b.hash = hashFile(b.doc.path.ptr) orelse return;
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(b, &pbuf) orelse return;
+        var raw: [*c]u8 = null;
+        var len: usize = 0;
+        if (c.g_file_get_contents(path.ptr, &raw, &len, null) == 0) return;
+        defer c.g_free(raw);
+        const parsed = store.decode(v.gpa, raw[0..len]) catch |e| {
+            // Keep the file: autosave must not overwrite what we could not read.
+            b.hash = null;
+            return v.toast("Cannot read stored annotations ({s}): {s}", .{ @errorName(e), path });
+        };
+        defer parsed.deinit();
+        var skipped: usize = 0;
+        for (parsed.value.annotations) |e| {
+            const obj = b.doc.importAnnot(e) catch {
+                skipped += 1;
+                continue;
+            };
+            b.stored.append(v.gpa, .{ .page = e.page, .obj = obj }) catch {
+                c.g_object_unref(obj);
+                skipped += 1;
+            };
+        }
+        if (skipped > 0) v.toast("Skipped {d} stored annotation{s} that did not fit this document", .{ skipped, if (skipped == 1) "" else "s" });
+    }
+
+    /// Writes `b`'s stored annotations, or removes the file when there are none.
+    fn saveStore(v: *Viewer, b: *Buffer) void {
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(b, &pbuf) orelse return;
+        if (b.stored.items.len == 0) {
+            const f = c.g_file_new_for_path(path.ptr);
+            defer c.g_object_unref(f);
+            _ = c.g_file_delete(f, null, null);
+            return;
+        }
+        var arena = std.heap.ArenaAllocator.init(v.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var entries: std.ArrayList(store.Entry) = .empty;
+        for (b.stored.items) |o| {
+            const e = (b.doc.exportAnnot(a, o.page, o.obj) catch null) orelse continue;
+            entries.append(a, e) catch return v.toast("Out of memory", .{});
+        }
+        const text = store.encode(a, .{ .path = b.doc.path, .annotations = entries.items }) catch return v.toast("Out of memory", .{});
+        var dbuf: [4096]u8 = undefined;
+        const dir = store.dirPath(&dbuf, std.mem.span(c.g_get_user_data_dir())) catch return;
+        _ = c.g_mkdir_with_parents(dir.ptr, 0o700);
+        var gerr: [*c]c.GError = null;
+        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), &gerr) == 0) {
+            const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
+            v.toast("Cannot store annotations: {s}", .{msg});
+            if (gerr) |e| c.g_error_free(e);
+        }
     }
 
     /// Points `p` at `b` with a fresh view. False when out of memory.
@@ -694,7 +796,7 @@ pub const Viewer = struct {
             return true;
         }
         v.quit_armed = now;
-        v.toast("Unsaved annotations \u{2014} :w to save, " ++ again ++ " to discard", .{});
+        v.toast("Unsaved changes to the PDF's annotations \u{2014} :w to save, " ++ again ++ " to discard", .{});
         return false;
     }
 
@@ -1330,7 +1432,7 @@ pub const Viewer = struct {
     /// False (with a hint naming `force_cmd`) when unsaved annotations would be lost.
     fn allowDiscard(v: *Viewer, lose: bool, force: bool, comptime force_cmd: []const u8) bool {
         if (force or !lose) return true;
-        v.toast("Unsaved annotations \u{2014} :w first, or " ++ force_cmd, .{});
+        v.toast("Unsaved changes to the PDF's annotations \u{2014} :w first, or " ++ force_cmd, .{});
         return false;
     }
 
@@ -1350,7 +1452,15 @@ pub const Viewer = struct {
             v.toast("Cannot save: {s}", .{std.mem.sliceTo(&err, 0)});
             return false;
         };
-        if (std.mem.eql(u8, target, l.buf.doc.path)) l.buf.dirty = false;
+        if (std.mem.eql(u8, target, l.buf.doc.path)) {
+            // The stored annotations are now part of the file, whose content
+            // (and so its store key) changed: retire the old entry.
+            const b = l.buf;
+            b.dirty = false;
+            b.clearStored(v.gpa);
+            v.saveStore(b);
+            b.hash = hashFile(b.doc.path.ptr);
+        }
         v.toast("Saved {s}", .{std.fs.path.basename(target)});
         return true;
     }
@@ -1747,12 +1857,14 @@ pub const Viewer = struct {
     }
 
     /// Drops page `i`'s cached annotations and re-renders it after an edit.
-    fn annotChanged(v: *Viewer, l: *Loaded, i: usize) void {
-        v.bufChanged(l.buf, i);
+    fn annotChanged(v: *Viewer, l: *Loaded, i: usize, stored: bool) void {
+        v.bufChanged(l.buf, i, stored);
     }
 
     /// Drops page `i`'s annotation list and re-renders it in every pane showing `buf`.
-    fn bufChanged(v: *Viewer, buf: *Buffer, i: usize) void {
+    /// A change to a stored annotation is saved to the store at once; any
+    /// other change marks the PDF dirty.
+    fn bufChanged(v: *Viewer, buf: *Buffer, i: usize, stored: bool) void {
         if (buf.annots[i]) |*list| {
             for (list.items) |a| a.deinit(v.gpa);
             list.deinit(v.gpa);
@@ -1762,7 +1874,7 @@ pub const Viewer = struct {
             if (ql.cache[i]) |*e| e.scale = 0;
             q.hover = null;
         };
-        buf.dirty = true;
+        if (stored) v.saveStore(buf) else buf.dirty = true;
         v.scheduleRender();
         v.queueDraw();
     }
@@ -1774,14 +1886,27 @@ pub const Viewer = struct {
         var rects: std.ArrayList(L.Rect) = .empty;
         defer rects.deinit(v.gpa);
         pt.selectionRects(v.gpa, sel.anchor, sel.cursor, &rects) catch return;
-        l.buf.doc.addMarkup(sel.page, kind, rects.items, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
-        v.annotChanged(l, sel.page);
+        const obj = l.buf.doc.addMarkup(sel.page, kind, rects.items, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
+        v.annotChanged(l, sel.page, v.storeNew(l.buf, sel.page, obj));
         const word: []const u8 = switch (kind) {
             .highlight => if (contents.len > 0) "Comment" else "Highlight",
             .underline => "Underline",
             .strikeout => "Strikeout",
         };
-        v.toast("{s} added  \u{00b7}  :w to save", .{word});
+        v.toast("{s} added", .{word});
+    }
+
+    /// Adds a new annotation to the store. False when it cannot be stored.
+    fn storeNew(v: *Viewer, b: *Buffer, page: usize, obj: *c.PopplerAnnot) bool {
+        if (b.hash == null) {
+            c.g_object_unref(obj);
+            return false;
+        }
+        b.stored.append(v.gpa, .{ .page = page, .obj = obj }) catch {
+            c.g_object_unref(obj);
+            return false;
+        };
+        return true;
     }
 
     fn cancelNote(v: *Viewer) void {
@@ -1816,15 +1941,15 @@ pub const Viewer = struct {
             .markup => |m| v.createMarkup(m.sel, m.kind, s),
             .sticky => |p| {
                 if (s.len == 0) return v.toast("Empty note discarded", .{});
-                l.buf.doc.addNote(p.page, p.x, p.y, s) catch return v.toast("Cannot add the note", .{});
-                v.annotChanged(l, p.page);
-                v.toast("Note added  \u{00b7}  :w to save", .{});
+                const obj = l.buf.doc.addNote(p.page, p.x, p.y, s) catch return v.toast("Cannot add the note", .{});
+                v.annotChanged(l, p.page, v.storeNew(l.buf, p.page, obj));
+                v.toast("Note added", .{});
             },
             .free_text => |p| {
                 if (s.len == 0) return v.toast("Empty text discarded", .{});
-                l.buf.doc.addFreeText(p.page, p.x, p.y, v.text_style, s) catch return v.toast("Cannot add the text", .{});
-                v.annotChanged(l, p.page);
-                v.toast("Text added  \u{00b7}  :w to save", .{});
+                const obj = l.buf.doc.addFreeText(p.page, p.x, p.y, v.text_style, s) catch return v.toast("Cannot add the text", .{});
+                v.annotChanged(l, p.page, v.storeNew(l.buf, p.page, obj));
+                v.toast("Text added", .{});
             },
             .edit => |e| {
                 const ref = e.ref;
@@ -1833,12 +1958,12 @@ pub const Viewer = struct {
                 if (a.kind == .free_text) {
                     if (s.len == 0) return v.removeAnnot(l, ref);
                     l.buf.doc.updateFreeText(a.*, v.text_style, s);
-                    v.annotChanged(l, ref.page);
+                    v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
                     if (e.panel) v.rebuildAnnotList();
                     return v.toast("Text updated", .{});
                 }
                 l.buf.doc.setContents(a.*, s);
-                v.annotChanged(l, ref.page);
+                v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
                 if (e.panel) v.rebuildAnnotList();
                 v.toast("{s}", .{if (s.len > 0) "Comment updated" else "Comment removed"});
             },
@@ -1944,8 +2069,10 @@ pub const Viewer = struct {
     fn removeAnnot(v: *Viewer, l: *Loaded, ref: AnnotRef) void {
         const a = v.annotAt(l, ref) orelse return;
         const kind = a.kind;
+        const stored = l.buf.isStored(a.obj);
         l.buf.doc.removeAnnot(a.*);
-        v.annotChanged(l, ref.page);
+        if (stored) _ = l.buf.unstore(a.obj);
+        v.annotChanged(l, ref.page, stored);
         v.toast("{s} deleted", .{kind.label()});
     }
 
@@ -2082,7 +2209,7 @@ pub const Viewer = struct {
         c.poppler_annot_set_flags(m.obj, m.flags);
         if (keep and moved) {
             m.buf.doc.moveAnnot(m.page, m.obj, m.x, m.y);
-            v.bufChanged(m.buf, m.page);
+            v.bufChanged(m.buf, m.page, m.buf.isStored(m.obj));
         }
         v.renderNow(m.buf, m.page);
         if (v.mode != .move) return;
@@ -2103,7 +2230,7 @@ pub const Viewer = struct {
                 }
             };
         }
-        if (keep and moved) v.toast("Moved  \u{00b7}  :w to save", .{});
+        if (keep and moved) v.toast("Moved", .{});
     }
 
     fn moveKey(v: *Viewer, key: input.Key) void {
@@ -2996,10 +3123,17 @@ pub const Viewer = struct {
             _ = drawText(cr, info, v.f_ui, pad + pw + 10, mid, theme.muted, 1, null);
         } else if (l) |ld| {
             const nw = drawText(cr, std.fs.path.basename(ld.buf.doc.path), v.f_bold, pad, mid, theme.fg, 0.9, @max(40, rx - pad - 30));
+            c.cairo_new_path(cr);
             if (ld.buf.dirty) {
                 c.cairo_arc(cr, pad + nw + 10, mid, 3.5, 0, 2 * pi);
                 setColor(cr, theme.match, 1);
                 c.cairo_fill(cr);
+            } else if (ld.buf.stored.items.len > 0) {
+                // Kept in the store but not yet written into the PDF.
+                c.cairo_arc(cr, pad + nw + 10, mid, 3, 0, 2 * pi);
+                setColor(cr, theme.match, 0.8);
+                c.cairo_set_line_width(cr, 1.2);
+                c.cairo_stroke(cr);
             }
         } else {
             _ = drawText(cr, "no document", v.f_ui, pad, mid, theme.muted, 1, null);
@@ -3090,6 +3224,16 @@ fn oneLine(s: []const u8, buf: []u8) []const u8 {
     while (n > 0 and !std.unicode.utf8ValidateSlice(s[0..n])) n -= 1;
     for (s[0..n], 0..) |ch, j| buf[j] = if (ch == '\n' or ch == '\r') ' ' else ch;
     return buf[0..n];
+}
+
+/// Store key of the file at `path`: the hex SHA-256 of its bytes.
+fn hashFile(path: [*:0]const u8) ?[64]u8 {
+    const mf = c.g_mapped_file_new(path, 0, null) orelse return null;
+    defer c.g_mapped_file_unref(mf);
+    const len = c.g_mapped_file_get_length(mf);
+    const ptr = c.g_mapped_file_get_contents(mf);
+    const data: []const u8 = if (len == 0 or ptr == null) "" else @as([*]const u8, @ptrCast(ptr))[0..len];
+    return store.digest(data);
 }
 
 /// Expands a leading `~/` and adds the sentinel.
