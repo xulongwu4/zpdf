@@ -23,7 +23,41 @@ const zoom_max: f64 = 800;
 const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move, thumbs };
 const ZoomMode = enum { fit_width, fit_page, custom };
 
-const Cached = struct { surface: *c.cairo_surface_t, scale: f64, dark: bool };
+/// A rendered page. `tex` wraps the same pixels for the GPU; it is made on
+/// first draw and freed with the surface.
+const Cached = struct {
+    surface: *c.cairo_surface_t,
+    scale: f64,
+    dark: bool,
+    tex: ?*c.GdkTexture = null,
+
+    fn free(self: Cached) void {
+        if (self.tex) |t| c.g_object_unref(t);
+        c.cairo_surface_destroy(self.surface);
+    }
+
+    /// The GPU texture for the surface; it shares the surface's memory.
+    fn texture(self: *Cached) ?*c.GdkTexture {
+        if (self.tex) |t| return t;
+        const sf = self.surface;
+        const h = c.cairo_image_surface_get_height(sf);
+        const stride = c.cairo_image_surface_get_stride(sf);
+        const bytes = c.g_bytes_new_with_free_func(
+            c.cairo_image_surface_get_data(sf),
+            @intCast(stride * h),
+            &releaseSurface,
+            c.cairo_surface_reference(sf),
+        ) orelse return null;
+        defer c.g_bytes_unref(bytes);
+        // Cairo's ARGB32 is premultiplied BGRA in memory on little-endian.
+        self.tex = c.gdk_memory_texture_new(c.cairo_image_surface_get_width(sf), h, c.GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, @intCast(stride));
+        return self.tex;
+    }
+};
+
+fn releaseSurface(data: ?*anyopaque) callconv(.c) void {
+    c.cairo_surface_destroy(@ptrCast(data));
+}
 
 /// A text selection on one page: char indices, both ends inclusive.
 const Sel = struct { page: usize = 0, anchor: usize = 0, cursor: usize = 0 };
@@ -124,7 +158,7 @@ const Buffer = struct {
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         self.clearStored(gpa);
-        for (self.thumbs) |e| if (e) |x| c.cairo_surface_destroy(x.surface);
+        for (self.thumbs) |e| if (e) |x| x.free();
         gpa.free(self.thumbs);
         for (self.texts) |*t| if (t.*) |*x| x.deinit(gpa);
         gpa.free(self.texts);
@@ -145,7 +179,7 @@ const Loaded = struct {
     cache: []?Cached,
 
     fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
-        for (self.cache) |e| if (e) |x| c.cairo_surface_destroy(x.surface);
+        for (self.cache) |e| if (e) |x| x.free();
         gpa.free(self.cache);
         self.lay.deinit(gpa);
         self.buf.refs -= 1;
@@ -324,7 +358,7 @@ pub const Viewer = struct {
         c.gtk_window_handle_set_child(@ptrCast(handle), title_box);
         c.gtk_window_set_titlebar(@ptrCast(win), handle);
 
-        const area = c.gtk_drawing_area_new();
+        const area: [*c]c.GtkWidget = @ptrCast(@alignCast(c.g_object_new_with_properties(canvasType(), 0, null, null)));
         c.gtk_widget_add_css_class(area, "zp-canvas");
         c.gtk_widget_set_hexpand(area, 1);
         c.gtk_widget_set_vexpand(area, 1);
@@ -344,7 +378,7 @@ pub const Viewer = struct {
             .f_mono = c.pango_font_description_from_string(theme.font_mono),
         };
 
-        c.gtk_drawing_area_set_draw_func(@ptrCast(area), &onDraw, v, null);
+        c.g_object_set_data(@ptrCast(area), "zp-viewer", v);
         c.gtk_drawing_area_set_draw_func(@ptrCast(tab_area), &onDrawTabs, v, null);
         const tab_click = c.gtk_gesture_click_new();
         connect(tab_click, "pressed", &onTabPress, v);
@@ -1229,13 +1263,13 @@ pub const Viewer = struct {
         if (pick) |p| {
             const scale = v.renderScale(l, p);
             const surf = l.buf.doc.render(p, scale, v.dark) orelse return false;
-            if (l.cache[p]) |old| c.cairo_surface_destroy(old.surface);
+            if (l.cache[p]) |old| old.free();
             l.cache[p] = .{ .surface = surf, .scale = scale, .dark = v.dark };
             v.queueDraw();
             return true;
         }
         for (l.cache, 0..) |*e, j| if (e.*) |x| if (j + 3 < lo or j > hi + 3) {
-            c.cairo_surface_destroy(x.surface);
+            x.free();
             e.* = null;
         };
         return false;
@@ -1258,7 +1292,7 @@ pub const Viewer = struct {
             for (want.lo..@min(want.hi, b.thumbs.len - 1) + 1) |i| if (v.thumbStale(b, i)) {
                 const scale = v.thumbScale(b, i);
                 const surf = b.doc.render(i, scale, v.dark) orelse return false;
-                if (b.thumbs[i]) |old| c.cairo_surface_destroy(old.surface);
+                if (b.thumbs[i]) |old| old.free();
                 b.thumbs[i] = .{ .surface = surf, .scale = scale, .dark = v.dark };
                 v.queueDraw();
                 return true;
@@ -2373,7 +2407,7 @@ pub const Viewer = struct {
         for (v.panes.items) |q| if (q.loaded) |*ql| if (ql.buf == buf) if (ql.cache[i]) |*e| {
             const scale = v.renderScale(ql, i);
             const surf = buf.doc.render(i, scale, v.dark) orelse continue;
-            c.cairo_surface_destroy(e.surface);
+            e.free();
             e.* = .{ .surface = surf, .scale = scale, .dark = v.dark };
         };
         v.queueDraw();
@@ -2523,39 +2557,52 @@ pub const Viewer = struct {
 
     // ── drawing ─────────────────────────────────────────────────────────
 
-    fn draw(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
+    /// Builds the frame as GTK render nodes. Pages and thumbnails are GPU
+    /// textures and plain fills are color nodes, so scrolling only moves
+    /// textures. Text and vector chrome go into cairo nodes kept to the
+    /// smallest bounds that hold them, since GTK rasterizes those on the CPU.
+    fn frame(v: *Viewer, s: *c.GtkSnapshot, w: f64, h: f64) void {
         v.updateDeviceScale();
         const vh = @max(0, h - bar_h);
         v.layoutTab();
         // Panes paint over this; the gaps between them stay as dividers.
-        setColor(cr, theme.gutter, 1);
-        c.cairo_paint(cr);
-        if (v.tabBarH() > 0) v.drawTabs(cr, w, tab_h, true);
-        v.thumb_want = .{ .{}, .{} };
-        if (v.strip) v.drawStrip(cr, v.stripTop(), vh - v.stripTop());
-        v.drawNode(cr, v.tab().root);
-        if (v.mode == .help) {
-            c.cairo_save(cr);
-            c.cairo_rectangle(cr, 0, 0, w, vh);
-            c.cairo_clip(cr);
-            v.drawHelp(cr, w, vh);
-            c.cairo_restore(cr);
+        fill(s, theme.gutter, 1, 0, 0, w, h);
+        if (v.tabBarH() > 0) {
+            const cr = cairoNode(s, 0, 0, w, tab_h);
+            defer c.cairo_destroy(cr);
+            v.drawTabs(cr, w, tab_h, true);
         }
-        v.drawBar(cr, w, h);
-        v.drawToast(cr, w, vh);
+        v.thumb_want = .{ .{}, .{} };
+        if (v.strip) v.snapStrip(s, v.stripTop(), vh - v.stripTop());
+        v.snapNode(s, v.tab().root);
+        if (v.mode == .help) {
+            const cr = cairoNode(s, 0, 0, w, vh);
+            defer c.cairo_destroy(cr);
+            v.drawHelp(cr, w, vh);
+        }
+        {
+            const cr = cairoNode(s, 0, vh, w, h - vh);
+            defer c.cairo_destroy(cr);
+            v.drawBar(cr, w, h);
+        }
+        if (v.toast_len > 0) {
+            const cr = cairoNode(s, 0, @max(0, vh - 60), w, @min(vh, 60));
+            defer c.cairo_destroy(cr);
+            v.drawToast(cr, w, vh);
+        }
     }
 
-    fn drawNode(v: *Viewer, cr: *c.cairo_t, node: *Node) void {
+    fn snapNode(v: *Viewer, s: *c.GtkSnapshot, node: *Node) void {
         switch (node.kind) {
-            .leaf => |p| v.drawPane(cr, p),
+            .leaf => |p| v.snapPane(s, p),
             .split => |sp| {
-                v.drawNode(cr, sp.a);
-                v.drawNode(cr, sp.b);
+                v.snapNode(s, sp.a);
+                v.snapNode(s, sp.b);
             },
         }
     }
 
-    fn drawPane(v: *Viewer, cr: *c.cairo_t, p: *Pane) void {
+    fn snapPane(v: *Viewer, s: *c.GtkSnapshot, p: *Pane) void {
         const saved = v.p;
         v.p = p;
         defer v.p = saved;
@@ -2566,31 +2613,46 @@ pub const Viewer = struct {
             p.layout_dirty = false;
             v.relayout();
         }
-        c.cairo_save(cr);
-        defer c.cairo_restore(cr);
-        c.cairo_translate(cr, p.x, p.y);
-        c.cairo_rectangle(cr, 0, 0, p.w, p.h);
-        c.cairo_clip(cr);
-        setColor(cr, theme.canvas, 1);
-        c.cairo_paint(cr);
+        c.gtk_snapshot_save(s);
+        defer c.gtk_snapshot_restore(s);
+        c.gtk_snapshot_translate(s, &point(p.x, p.y));
+        c.gtk_snapshot_push_clip(s, &rect(0, 0, p.w, p.h));
+        defer c.gtk_snapshot_pop(s);
+        fill(s, theme.canvas, 1, 0, 0, p.w, p.h);
         if (v.doc()) |l| {
-            v.drawPages(cr, l);
-            v.drawScrollbar(cr, l, p.w, p.h);
-            if (v.mode == .normal or v.mode == .visual) v.drawHover(cr, l, p.w);
-        } else v.drawEmpty(cr, p.w, p.h);
+            v.snapPages(s, l);
+            {
+                const cr = cairoNode(s, p.w - 10, 0, 10, p.h);
+                defer c.cairo_destroy(cr);
+                v.drawScrollbar(cr, l, p.w, p.h);
+            }
+            if (p.hover != null and (v.mode == .normal or v.mode == .visual)) {
+                const cr = cairoNode(s, 0, 0, p.w, p.h);
+                defer c.cairo_destroy(cr);
+                v.drawHover(cr, l, p.w);
+            }
+        } else {
+            const cr = cairoNode(s, 0, 0, p.w, p.h);
+            defer c.cairo_destroy(cr);
+            v.drawEmpty(cr, p.w, p.h);
+        }
         const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .thumbs);
         if (focused) switch (v.mode) {
-            .outline => v.drawOutline(cr, p.w, p.h),
-            .annots => v.drawAnnots(cr, p.w, p.h),
-            .thumbs => v.drawGrid(cr, p.w, p.h),
+            .outline, .annots => {
+                const cr = cairoNode(s, 0, 0, p.w, p.h);
+                defer c.cairo_destroy(cr);
+                if (v.mode == .outline) v.drawOutline(cr, p.w, p.h) else v.drawAnnots(cr, p.w, p.h);
+            },
+            .thumbs => v.snapGrid(s, p.w, p.h),
             else => {},
         };
         if (!v.splitCount()) return;
-        if (!focused) {
-            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
-            c.cairo_paint(cr);
+        if (!focused) fillRgba(s, 0, 0, 0, 0.22, 0, 0, p.w, p.h);
+        if (!panel) {
+            const cr = cairoNode(s, 0, 0, p.w, 42);
+            defer c.cairo_destroy(cr);
+            v.drawPaneLabel(cr, focused);
         }
-        if (!panel) v.drawPaneLabel(cr, focused);
     }
 
     /// File name and page in the corner of each pane of a split tab.
@@ -2687,7 +2749,7 @@ pub const Viewer = struct {
         return @round(x * v.device_scale) / v.device_scale;
     }
 
-    fn drawPages(v: *Viewer, cr: *c.cairo_t, l: *Loaded) void {
+    fn snapPages(v: *Viewer, s: *c.GtkSnapshot, l: *Loaded) void {
         const bottom = v.p.sy + v.p.vh;
         const ppu = l.lay.ppu;
         var need_render = false;
@@ -2697,67 +2759,89 @@ pub const Viewer = struct {
             if (r.y > bottom) break;
             const x = v.snap(r.x - v.p.sx);
             const y = v.snap(r.y - v.p.sy);
+            const page = rect(x, y, r.w, r.h);
 
             // Soft shadow.
-            var k: f64 = 1;
-            while (k <= 6) : (k += 1) {
-                c.cairo_set_source_rgba(cr, 0, 0, 0, 0.05);
-                roundRect(cr, x - k, y - k + 2, r.w + 2 * k, r.h + 2 * k, k + 1);
-                c.cairo_fill(cr);
-            }
+            var rr: c.GskRoundedRect = undefined;
+            _ = c.gsk_rounded_rect_init_from_rect(&rr, &page, 1);
+            c.gtk_snapshot_append_outset_shadow(s, &rr, &rgba(0, 0, 0, 0.3), 0, 2, 0, 6);
 
-            if (l.cache[i]) |e| {
-                c.cairo_save(cr);
-                c.cairo_rectangle(cr, x, y, r.w, r.h);
-                c.cairo_clip(cr);
-                c.cairo_translate(cr, x, y);
+            const tex = if (l.cache[i]) |*e| e.texture() else null;
+            if (tex) |t| {
+                // A page cached at another zoom is stretched until re-rendered.
+                const e = l.cache[i].?;
                 const f = ppu / e.scale;
-                c.cairo_scale(cr, f, f);
-                c.cairo_set_source_surface(cr, e.surface, 0, 0);
-                c.cairo_paint(cr);
-                c.cairo_restore(cr);
+                const tw: f64 = @floatFromInt(c.cairo_image_surface_get_width(e.surface));
+                const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
+                c.gtk_snapshot_push_clip(s, &page);
+                c.gtk_snapshot_append_scaled_texture(s, t, c.GSK_SCALING_FILTER_LINEAR, &rect(x, y, tw * f, th * f));
+                c.gtk_snapshot_pop(s);
                 if (v.stale(l, i)) need_render = true;
             } else {
-                if (v.dark) setRgb8(cr, theme.recolor_dark) else c.cairo_set_source_rgb(cr, 1, 1, 1);
-                c.cairo_rectangle(cr, x, y, r.w, r.h);
-                c.cairo_fill(cr);
+                if (v.dark) fillRgb8(s, theme.recolor_dark, x, y, r.w, r.h) else fillRgba(s, 1, 1, 1, 1, x, y, r.w, r.h);
                 need_render = true;
             }
 
-            if (v.moving) |m| if (m.buf == l.buf and m.page == i) if (m.sprite) |sp| {
-                c.cairo_save(cr);
-                c.cairo_rectangle(cr, x, y, r.w, r.h);
-                c.cairo_clip(cr);
-                c.cairo_translate(cr, x + (m.x + m.sprite_dx) * ppu, y + (m.y + m.sprite_dy) * ppu);
-                const f = ppu / m.sprite_scale;
-                c.cairo_scale(cr, f, f);
-                c.cairo_set_source_surface(cr, sp, 0, 0);
-                c.cairo_paint(cr);
-                c.cairo_restore(cr);
-            };
-
-            for (v.p.matches.items, 0..) |m, mi| {
-                if (m.page != i) continue;
-                const current = v.p.match_idx == mi;
-                roundRect(cr, x + m.rect.x * ppu - 1.5, y + m.rect.y * ppu - 1.5, m.rect.w * ppu + 3, m.rect.h * ppu + 3, 3);
-                if (current) {
-                    setColor(cr, theme.accent, 0.35);
-                    c.cairo_fill_preserve(cr);
-                    setColor(cr, theme.accent, 0.95);
-                    c.cairo_set_line_width(cr, 1.5);
-                    c.cairo_stroke(cr);
-                } else {
-                    setColor(cr, theme.match, 0.38);
-                    c.cairo_fill(cr);
+            if (v.pageOverlay(l, i)) {
+                // Marks can reach a little past the page edge.
+                const x0 = @max(0, x - 8);
+                const y0 = @max(0, y - 8);
+                const x1 = @min(v.p.w, x + r.w + 8);
+                const y1 = @min(v.p.h, y + r.h + 8);
+                if (x1 > x0 and y1 > y0) {
+                    const cr = cairoNode(s, x0, y0, x1 - x0, y1 - y0);
+                    defer c.cairo_destroy(cr);
+                    v.drawPageMarks(cr, l, i, x, y);
                 }
-            }
-
-            if (v.isFocus()) {
-                if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
-                v.drawAnnotMarks(cr, l, i, x, y);
             }
         }
         if (need_render) v.scheduleRender();
+    }
+
+    /// Whether page `i` has anything drawn over it this frame.
+    fn pageOverlay(v: *Viewer, l: *Loaded, i: usize) bool {
+        if (v.isFocus() and v.mode != .normal) return true;
+        if (v.moving) |m| if (m.buf == l.buf and m.page == i) return true;
+        for (v.p.matches.items) |m| if (m.page == i) return true;
+        return false;
+    }
+
+    /// The dragged annotation, search matches, hints and selection marks.
+    fn drawPageMarks(v: *Viewer, cr: *c.cairo_t, l: *Loaded, i: usize, x: f64, y: f64) void {
+        const ppu = l.lay.ppu;
+        const r = l.lay.pageRect(i);
+        if (v.moving) |m| if (m.buf == l.buf and m.page == i) if (m.sprite) |sp| {
+            c.cairo_save(cr);
+            c.cairo_rectangle(cr, x, y, r.w, r.h);
+            c.cairo_clip(cr);
+            c.cairo_translate(cr, x + (m.x + m.sprite_dx) * ppu, y + (m.y + m.sprite_dy) * ppu);
+            const f = ppu / m.sprite_scale;
+            c.cairo_scale(cr, f, f);
+            c.cairo_set_source_surface(cr, sp, 0, 0);
+            c.cairo_paint(cr);
+            c.cairo_restore(cr);
+        };
+
+        for (v.p.matches.items, 0..) |m, mi| {
+            if (m.page != i) continue;
+            const current = v.p.match_idx == mi;
+            roundRect(cr, x + m.rect.x * ppu - 1.5, y + m.rect.y * ppu - 1.5, m.rect.w * ppu + 3, m.rect.h * ppu + 3, 3);
+            if (current) {
+                setColor(cr, theme.accent, 0.35);
+                c.cairo_fill_preserve(cr);
+                setColor(cr, theme.accent, 0.95);
+                c.cairo_set_line_width(cr, 1.5);
+                c.cairo_stroke(cr);
+            } else {
+                setColor(cr, theme.match, 0.38);
+                c.cairo_fill(cr);
+            }
+        }
+
+        if (v.isFocus()) {
+            if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
+            v.drawAnnotMarks(cr, l, i, x, y);
+        }
     }
 
     /// Selection, note placement and panel focus drawn over page `i` at (x, y).
@@ -3086,24 +3170,18 @@ pub const Viewer = struct {
     }
 
     /// One thumbnail in its box at (x, y): page image, frame and number.
-    fn drawThumb(v: *Viewer, cr: *c.cairo_t, b: *Buffer, i: usize, x: f64, y: f64, selected: bool, current: bool) void {
+    fn drawThumb(v: *Viewer, cr: *c.cairo_t, b: *Buffer, i: usize, x: f64, y: f64, selected: bool, current: bool, out: *Images) void {
         const r = thumbs.pageRect(b.doc.sizes[i], x, y, b.thumb_box_h);
         // Shadow, then the page or a placeholder until it is rendered.
         roundRect(cr, r.x - 1, r.y + 1, r.w + 2, r.h + 3, 3);
         c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
         c.cairo_fill(cr);
-        if (b.thumbs[i]) |e| {
-            c.cairo_save(cr);
-            c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
-            c.cairo_clip(cr);
-            c.cairo_translate(cr, r.x, r.y);
-            const sw: f64 = @floatFromInt(c.cairo_image_surface_get_width(e.surface));
-            const k = r.w / sw;
-            c.cairo_scale(cr, k, k);
-            c.cairo_set_source_surface(cr, e.surface, 0, 0);
-            c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_GOOD);
-            c.cairo_paint(cr);
-            c.cairo_restore(cr);
+        const tex = if (b.thumbs[i]) |*e| e.texture() else null;
+        if (tex) |t| {
+            const e = b.thumbs[i].?;
+            const k = r.w / @as(f64, @floatFromInt(c.cairo_image_surface_get_width(e.surface)));
+            const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
+            out.add(t, r, th * k);
         } else {
             c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
             if (v.dark) setRgb8(cr, theme.recolor_dark) else c.cairo_set_source_rgb(cr, 1, 1, 1);
@@ -3128,7 +3206,17 @@ pub const Viewer = struct {
     }
 
     /// The page grid over the focused pane.
-    fn drawGrid(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
+    fn snapGrid(v: *Viewer, s: *c.GtkSnapshot, w: f64, h: f64) void {
+        var images: Images = .{};
+        {
+            const cr = cairoNode(s, 0, 0, w, h);
+            defer c.cairo_destroy(cr);
+            v.drawGrid(cr, w, h, &images);
+        }
+        images.snap(s);
+    }
+
+    fn drawGrid(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64, out: *Images) void {
         const l = v.doc() orelse return;
         const b = l.buf;
         const g = thumbs.Grid.init(l.lay.sizes.len, w, b.thumb_box_h);
@@ -3139,7 +3227,7 @@ pub const Viewer = struct {
         const cur = v.currentPage();
         for (vis[0]..vis[1] + 1) |i| {
             const o = g.cell(i);
-            v.drawThumb(cr, b, i, o[0], o[1] - v.thumb_scroll, i == v.thumb_sel, i == cur);
+            v.drawThumb(cr, b, i, o[0], o[1] - v.thumb_scroll, i == v.thumb_sel, i == cur, out);
         }
         // Render a row beyond each edge so short scrolls find pages ready.
         v.thumb_want[0] = .{ .buf = b, .lo = vis[0] -| g.cols, .hi = @min(g.n - 1, vis[1] + g.cols) };
@@ -3154,7 +3242,19 @@ pub const Viewer = struct {
     }
 
     /// The strip of thumbnails on the left; it follows the focused pane.
-    fn drawStrip(v: *Viewer, cr: *c.cairo_t, top: f64, h: f64) void {
+    fn snapStrip(v: *Viewer, s: *c.GtkSnapshot, top: f64, h: f64) void {
+        var images: Images = .{};
+        {
+            const cr = cairoNode(s, 0, top, thumbs.strip_w, h);
+            defer c.cairo_destroy(cr);
+            v.drawStrip(cr, top, h, &images);
+        }
+        c.gtk_snapshot_push_clip(s, &rect(0, top, thumbs.strip_w, h));
+        defer c.gtk_snapshot_pop(s);
+        images.snap(s);
+    }
+
+    fn drawStrip(v: *Viewer, cr: *c.cairo_t, top: f64, h: f64, out: *Images) void {
         c.cairo_save(cr);
         defer c.cairo_restore(cr);
         c.cairo_rectangle(cr, 0, top, thumbs.strip_w, h);
@@ -3181,7 +3281,7 @@ pub const Viewer = struct {
         while (i < n) : (i += 1) {
             const y = top + thumbs.strip_pad + @as(f64, @floatFromInt(i)) * cell - v.strip_scroll;
             if (y > top + h) break;
-            v.drawThumb(cr, b, i, thumbs.strip_pad, y, false, i == cur);
+            v.drawThumb(cr, b, i, thumbs.strip_pad, y, false, i == cur, out);
             last = i;
         }
         v.thumb_want[1] = .{ .buf = b, .lo = first -| 2, .hi = @min(n - 1, last + 2) };
@@ -3483,6 +3583,89 @@ pub const Viewer = struct {
     }
 };
 
+/// Thumbnail textures collected while their chrome is drawn in cairo, then
+/// added on top as texture nodes.
+const Images = struct {
+    items: [256]struct { tex: *c.GdkTexture, r: L.Rect, h: f64 } = undefined,
+    n: usize = 0,
+
+    /// Texture `t` clipped to `r`, drawn `h` tall from r's top.
+    fn add(self: *Images, t: *c.GdkTexture, r: L.Rect, h: f64) void {
+        if (self.n == self.items.len) return;
+        self.items[self.n] = .{ .tex = t, .r = r, .h = h };
+        self.n += 1;
+    }
+
+    fn snap(self: *const Images, s: *c.GtkSnapshot) void {
+        for (self.items[0..self.n]) |it| {
+            c.gtk_snapshot_push_clip(s, &rect(it.r.x, it.r.y, it.r.w, it.r.h));
+            c.gtk_snapshot_append_scaled_texture(s, it.tex, c.GSK_SCALING_FILTER_TRILINEAR, &rect(it.r.x, it.r.y, it.r.w, it.h));
+            c.gtk_snapshot_pop(s);
+        }
+    }
+};
+
+// ── render node helpers ─────────────────────────────────────────────────
+
+fn rect(x: f64, y: f64, w: f64, h: f64) c.graphene_rect_t {
+    return .{ .origin = .{ .x = @floatCast(x), .y = @floatCast(y) }, .size = .{ .width = @floatCast(w), .height = @floatCast(h) } };
+}
+
+fn point(x: f64, y: f64) c.graphene_point_t {
+    return .{ .x = @floatCast(x), .y = @floatCast(y) };
+}
+
+fn rgba(r: f64, g: f64, b: f64, a: f64) c.GdkRGBA {
+    return .{ .red = @floatCast(r), .green = @floatCast(g), .blue = @floatCast(b), .alpha = @floatCast(a) };
+}
+
+fn fillRgba(s: *c.GtkSnapshot, r: f64, g: f64, b: f64, a: f64, x: f64, y: f64, w: f64, h: f64) void {
+    c.gtk_snapshot_append_color(s, &rgba(r, g, b, a), &rect(x, y, w, h));
+}
+
+fn fill(s: *c.GtkSnapshot, col: theme.Rgb, a: f64, x: f64, y: f64, w: f64, h: f64) void {
+    fillRgba(s, col.r, col.g, col.b, a, x, y, w, h);
+}
+
+fn fillRgb8(s: *c.GtkSnapshot, rgb: [3]u8, x: f64, y: f64, w: f64, h: f64) void {
+    const k = 1.0 / 255.0;
+    fillRgba(s, @as(f64, @floatFromInt(rgb[0])) * k, @as(f64, @floatFromInt(rgb[1])) * k, @as(f64, @floatFromInt(rgb[2])) * k, 1, x, y, w, h);
+}
+
+/// A cairo node over the given bounds. GTK rasterizes it on the CPU, so keep
+/// the bounds small. The caller destroys the context.
+fn cairoNode(s: *c.GtkSnapshot, x: f64, y: f64, w: f64, h: f64) *c.cairo_t {
+    return c.gtk_snapshot_append_cairo(s, &rect(x, y, @max(0, w), @max(0, h))).?;
+}
+
+// ── the canvas widget ───────────────────────────────────────────────────
+
+var canvas_type: c.GType = 0;
+
+/// A plain GtkWidget subclass whose snapshot builds the frame.
+fn canvasType() c.GType {
+    if (canvas_type == 0) canvas_type = c.g_type_register_static_simple(
+        c.gtk_widget_get_type(),
+        "ZpCanvas",
+        @sizeOf(c.GtkWidgetClass),
+        &canvasClassInit,
+        @sizeOf(c.GtkWidget),
+        null,
+        0,
+    );
+    return canvas_type;
+}
+
+fn canvasClassInit(klass: c.gpointer, _: c.gpointer) callconv(.c) void {
+    const wc: *c.GtkWidgetClass = @ptrCast(@alignCast(klass));
+    wc.snapshot = &onSnapshot;
+}
+
+fn onSnapshot(widget: [*c]c.GtkWidget, s: ?*c.GtkSnapshot) callconv(.c) void {
+    const data = c.g_object_get_data(@ptrCast(widget), "zp-viewer") orelse return;
+    from(data).frame(s.?, @floatFromInt(c.gtk_widget_get_width(widget)), @floatFromInt(c.gtk_widget_get_height(widget)));
+}
+
 // ── cairo / pango helpers ───────────────────────────────────────────────
 
 fn setColor(cr: *c.cairo_t, col: theme.Rgb, a: f64) void {
@@ -3625,10 +3808,6 @@ fn connect(obj: anytype, sig: [*:0]const u8, cb: anytype, v: *Viewer) void {
 
 fn from(data: ?*anyopaque) *Viewer {
     return @ptrCast(@alignCast(data));
-}
-
-fn onDraw(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: c.gpointer) callconv(.c) void {
-    from(data).draw(cr.?, @floatFromInt(w), @floatFromInt(h));
 }
 
 fn onDrawTabs(_: [*c]c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: c.gpointer) callconv(.c) void {
