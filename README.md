@@ -239,8 +239,8 @@ off.
 | `highlight-palette` | 1–9 colors separated by commas: the colors picked by a count (`2m`) or by `1`–`9` in the annotation list | `#ffe066,#b2f2bb,#a5d8ff,#fcc2d7,#ffc078,#d0bfff,#ffa8a8,#ced4da` |
 | `author` | text written as the annotation author | your user name |
 | `recolor` | boolean: start with dark pages | off |
-| `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#242429` |
-| `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#dcdce2` |
+| `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |
+| `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#d6d6de` |
 | `dark-highlight-opacity` | 0–1: how strongly highlights show on dark pages, where they are laid over the recolored page | 0.42 |
 | `zoom` | `width`, `page` or a percentage such as `120%` | `width` |
 | `smooth-scroll` | boolean | on |

@@ -80,8 +80,8 @@ pub const Settings = struct {
     palette_len: usize = default_palette.len,
     /// Dark-mode colors, named as in zathura: `recolor-lightcolor` replaces
     /// white (the paper), `recolor-darkcolor` replaces black (the ink).
-    recolor_lightcolor: [3]u8 = .{ 0x24, 0x24, 0x29 },
-    recolor_darkcolor: [3]u8 = .{ 0xdc, 0xdc, 0xe2 },
+    recolor_lightcolor: [3]u8 = .{ 0x1b, 0x1b, 0x21 },
+    recolor_darkcolor: [3]u8 = .{ 0xd6, 0xd6, 0xde },
     /// Opacity of highlights laid over recolored (dark) pages.
     dark_highlight_opacity: f64 = 0.42,
     /// Drawing: pen color and width in points.
