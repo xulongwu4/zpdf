@@ -522,7 +522,7 @@ pub const Viewer = struct {
                     .text_size => v.text_style.size = st.text_size,
                     .text_color => v.text_style.color = st.text_color,
                     .recolor => v.dark = st.recolor,
-                    .recolor_lightcolor, .recolor_darkcolor => v.dropDarkRenders(),
+                    .recolor_lightcolor, .recolor_darkcolor, .dark_highlight_opacity => v.dropDarkRenders(),
                     .draw_color => v.pen_color = st.draw_color,
                     .draw_width => v.pen_width = st.draw_width,
                     else => {},

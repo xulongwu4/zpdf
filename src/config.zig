@@ -82,6 +82,8 @@ pub const Settings = struct {
     /// white (the paper), `recolor-darkcolor` replaces black (the ink).
     recolor_lightcolor: [3]u8 = .{ 0x1b, 0x1b, 0x21 },
     recolor_darkcolor: [3]u8 = .{ 0xd6, 0xd6, 0xde },
+    /// Opacity of highlights laid over recolored (dark) pages.
+    dark_highlight_opacity: f64 = 0.42,
     /// Drawing: pen color and width in points.
     draw_color: [3]u8 = text_colors[0],
     draw_width: f64 = 2,
@@ -115,6 +117,7 @@ pub const Option = enum {
     highlight_palette,
     recolor_lightcolor,
     recolor_darkcolor,
+    dark_highlight_opacity,
     draw_color,
     draw_width,
     author,
@@ -226,6 +229,11 @@ pub const Config = struct {
                 if (n < draw_width_min or n > draw_width_max) return .{ .err = "Width must be 0.5 to 20" };
                 st.draw_width = n;
             },
+            .dark_highlight_opacity => {
+                const n = parseNumber(value) orelse return .{ .err = "Expected a number" };
+                if (n < 0 or n > 1) return .{ .err = "Opacity must be 0 to 1" };
+                st.dark_highlight_opacity = n;
+            },
             .scroll_step => {
                 const n = parseNumber(value) orelse return .{ .err = "Expected a number" };
                 if (n < 1 or n > 2000) return .{ .err = "Step must be 1 to 2000" };
@@ -291,6 +299,7 @@ pub const Config = struct {
             .text_size => w.print("{d}", .{st.text_size}),
             .scroll_step => w.print("{d}", .{st.scroll_step}),
             .draw_width => w.print("{d}", .{st.draw_width}),
+            .dark_highlight_opacity => w.print("{d}", .{st.dark_highlight_opacity}),
             .recolor => w.writeAll(if (st.recolor) "true" else "false"),
             .smooth_scroll => w.writeAll(if (st.smooth_scroll) "true" else "false"),
             .tabs_in_titlebar => w.writeAll(if (st.tabs_in_titlebar) "true" else "false"),
@@ -486,6 +495,9 @@ test "set options" {
     try t.expectEqual([3]u8{ 0xaa, 0xbb, 0xcc }, cfg.settings.highlight_color);
     try t.expectEqual(Effect{ .set = .draw_width }, cfg.apply("set draw-width 3.5"));
     try t.expectEqual(@as(f64, 3.5), cfg.settings.draw_width);
+    try t.expectEqual(Effect{ .set = .dark_highlight_opacity }, cfg.apply("set dark-highlight-opacity 0.6"));
+    try t.expectEqual(@as(f64, 0.6), cfg.settings.dark_highlight_opacity);
+    try t.expect(cfg.apply("set dark-highlight-opacity 2") == .err);
     try t.expectEqual(Effect{ .set = .draw_color }, cfg.apply("set draw-color blue"));
     try t.expectEqual(text_colors[1], cfg.settings.draw_color);
     try t.expect(cfg.apply("set draw-width 50") == .err);

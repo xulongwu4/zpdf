@@ -433,22 +433,28 @@ pub const Document = struct {
         }
         const cr = c.cairo_create(surf);
         c.cairo_set_source_rgb(cr, 1, 1, 1);
+        defer c.cairo_destroy(cr);
         c.cairo_paint(cr);
         c.cairo_scale(cr, scale, scale);
         // Highlights are drawn here, square-ended, instead of by poppler,
-        // whose highlight appearance has rounded ends.
+        // whose highlight appearance has rounded ends. On light pages they
+        // multiply with the page; on dark pages they are laid over the
+        // recolored page, translucent, so they keep their own colors.
         c.poppler_page_render_full(self.pages[i], cr, 0, render_flags);
-        self.drawHighlights(i, cr);
-        c.cairo_destroy(cr);
-        c.cairo_surface_flush(surf);
-        if (dark) {
-            const stride: usize = @intCast(c.cairo_image_surface_get_stride(surf));
-            const data = c.cairo_image_surface_get_data(surf);
-            const uw: usize = @intCast(w);
-            const uh: usize = @intCast(h);
-            recolor.apply(data[0 .. stride * uh], stride, uw, uh, settings.recolor_lightcolor, settings.recolor_darkcolor);
-            c.cairo_surface_mark_dirty(surf);
+        if (!dark) {
+            self.drawHighlights(i, cr, false);
+            c.cairo_surface_flush(surf);
+            return surf;
         }
+        c.cairo_surface_flush(surf);
+        const stride: usize = @intCast(c.cairo_image_surface_get_stride(surf));
+        const data = c.cairo_image_surface_get_data(surf);
+        const uw: usize = @intCast(w);
+        const uh: usize = @intCast(h);
+        recolor.apply(data[0 .. stride * uh], stride, uw, uh, settings.recolor_lightcolor, settings.recolor_darkcolor);
+        c.cairo_surface_mark_dirty(surf);
+        self.drawHighlights(i, cr, true);
+        c.cairo_surface_flush(surf);
         return surf;
     }
 
@@ -456,14 +462,16 @@ pub const Document = struct {
 
     /// Paints page `i`'s highlight annotations onto `cr` (in points): one
     /// rectangle per quadrilateral, multiplied with the page so text stays
-    /// dark. Overlapping rectangles of one annotation are filled once.
-    fn drawHighlights(self: *Document, i: usize, cr: ?*c.cairo_t) void {
+    /// dark, or on `dark` pages blended over it at
+    /// `dark_highlight_opacity`. Overlapping rectangles of one annotation
+    /// are filled once.
+    fn drawHighlights(self: *Document, i: usize, cr: ?*c.cairo_t, dark: bool) void {
         const h = self.sizes[i].h;
         const mapping = c.poppler_page_get_annot_mapping(self.pages[i]);
         defer c.poppler_page_free_annot_mapping(mapping);
         c.cairo_save(cr);
         defer c.cairo_restore(cr);
-        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_MULTIPLY);
+        c.cairo_set_operator(cr, if (dark) c.CAIRO_OPERATOR_OVER else c.CAIRO_OPERATOR_MULTIPLY);
         c.cairo_set_fill_rule(cr, c.CAIRO_FILL_RULE_WINDING);
         var node = mapping;
         while (node != null) : (node = node.*.next) {
@@ -488,7 +496,8 @@ pub const Document = struct {
             const pc = c.poppler_annot_get_color(obj);
             const rgb = if (pc != null) fromPopplerColor(pc.*) else settings.highlight_color;
             c.g_free(pc);
-            const alpha = std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1);
+            const own = std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1);
+            const alpha = if (dark) own * settings.dark_highlight_opacity else own;
             c.cairo_set_source_rgba(cr, @as(f64, @floatFromInt(rgb[0])) / 255, @as(f64, @floatFromInt(rgb[1])) / 255, @as(f64, @floatFromInt(rgb[2])) / 255, alpha);
             c.cairo_fill(cr);
         }

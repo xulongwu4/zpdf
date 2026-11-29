@@ -241,6 +241,7 @@ off.
 | `recolor` | boolean: start with dark pages | off |
 | `recolor-lightcolor` | a color: what white (the paper) becomes on dark pages | `#1b1b21` |
 | `recolor-darkcolor` | a color: what black (the ink) becomes on dark pages | `#d6d6de` |
+| `dark-highlight-opacity` | 0–1: how strongly highlights show on dark pages, where they are laid over the recolored page | 0.42 |
 | `zoom` | `width`, `page` or a percentage such as `120%` | `width` |
 | `smooth-scroll` | boolean | on |
 | `tabs-in-titlebar` | boolean: with several tabs, show them in the title bar instead of in a row below it | off |
