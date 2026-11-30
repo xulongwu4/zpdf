@@ -88,7 +88,7 @@ pub const Annot = struct {
     /// Font, size and color of a free-text annotation.
     style: ?TextStyle = null,
     /// A highlight's rectangles, top-left in points; empty for other kinds.
-    quads: []const layout.Rect = &.{},
+    quads: []layout.Rect = &.{},
     /// Markup opacity (0..1).
     opacity: f64 = 1,
     hidden: bool = false,
@@ -627,7 +627,7 @@ pub const Document = struct {
             }
             const style: ?TextStyle = if (kind == .free_text) freeTextStyle(obj) else null;
             if (style) |st| color = st.color;
-            const quads = if (kind == .highlight) try self.quadRects(i, obj) else &.{};
+            const quads: []layout.Rect = if (kind == .highlight) try self.quadRects(i, obj) else &.{};
             errdefer if (quads.len > 0) self.gpa.free(quads);
             try out.append(self.gpa, .{
                 .page = i,
@@ -650,6 +650,17 @@ pub const Document = struct {
             }
         };
         std.mem.sort(Annot, out.items[start..], {}, S.lessThan);
+        // Highlights saved with overlapping lines (by older zpdf builds or
+        // other apps) are drawn so neighboring lines meet instead.
+        const added = out.items[start..];
+        for (added, 0..) |*a, ai| if (a.kind == .highlight) {
+            for (a.quads, 0..) |*q, qi| {
+                for (added[ai..], ai..) |*b, bi| if (b.kind == .highlight) {
+                    const from = if (bi == ai) qi + 1 else 0;
+                    for (b.quads[from..]) |*r| text_mod.separate(q, r);
+                };
+            }
+        };
     }
 
     /// The bounding rectangles of a text-markup annotation's

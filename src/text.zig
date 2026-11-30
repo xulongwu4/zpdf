@@ -14,6 +14,24 @@ fn isSpace(cp: u21) bool {
     return cp == ' ' or cp == '\n' or cp == '\r' or cp == '\t' or cp == 0xa0;
 }
 
+/// Makes two boxes on consecutive lines meet instead of overlapping: when
+/// they overlap horizontally and vertically by less than half the shorter
+/// one's height, both are cut at the middle of the overlap. Glyph boxes are
+/// often taller than the line spacing, so highlights of neighboring lines
+/// would otherwise cover each other.
+pub fn separate(a: *Rect, b: *Rect) void {
+    if (@min(a.x + a.w, b.x + b.w) <= @max(a.x, b.x)) return;
+    const up, const down = if (a.y <= b.y) .{ a, b } else .{ b, a };
+    const up_bottom = up.y + up.h;
+    const down_bottom = down.y + down.h;
+    const overlap = up_bottom - down.y;
+    if (overlap <= 0 or overlap >= 0.5 * @min(up.h, down.h)) return;
+    const mid = (up_bottom + down.y) / 2;
+    up.h = mid - up.y;
+    down.y = mid;
+    down.h = down_bottom - mid;
+}
+
 fn unite(a: ?Rect, b: Rect) Rect {
     const r = a orelse return b;
     const x = @min(r.x, b.x);
@@ -207,7 +225,20 @@ pub const PageText = struct {
             for (@max(lo, ln.start)..@min(hi + 1, ln.end)) |j| {
                 if (self.word(j)) box = unite(box, self.chars[j].rect);
             }
-            if (box) |r| try out.append(gpa, r);
+            if (box) |r| {
+                var r_ = r;
+                // Stop at the lines above and below, selected or not, so
+                // this and any other highlight there meet without overlap.
+                if (li > 0) {
+                    var prev = self.lines[li - 1].rect;
+                    separate(&prev, &r_);
+                }
+                if (li + 1 < self.lines.len) {
+                    var next = self.lines[li + 1].rect;
+                    separate(&r_, &next);
+                }
+                try out.append(gpa, r_);
+            }
         }
     }
 
@@ -307,4 +338,59 @@ test "word starts" {
     try t.expectEqualSlices(usize, &.{ 1, 6, 12 }, starts[0..n]);
     try t.expectEqual(@as(usize, 2), p.runEnd(1));
     try t.expectEqual(@as(usize, 13), p.runEnd(12));
+}
+
+test "separate cuts overlapping lines at the middle" {
+    var a: Rect = .{ .x = 0, .y = 0, .w = 50, .h = 10 };
+    var b: Rect = .{ .x = 10, .y = 8, .w = 50, .h = 10 };
+    separate(&b, &a);
+    try t.expectEqual(@as(f64, 9), a.y + a.h);
+    try t.expectEqual(@as(f64, 9), b.y);
+    try t.expectEqual(@as(f64, 18), b.y + b.h);
+    // Same line (overlap of half the height or more): unchanged.
+    var c: Rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 };
+    var e: Rect = .{ .x = 5, .y = 4, .w = 10, .h = 10 };
+    separate(&c, &e);
+    try t.expectEqual(@as(f64, 10), c.h);
+    try t.expectEqual(@as(f64, 4), e.y);
+    // Side by side columns: unchanged.
+    var f: Rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 };
+    var g: Rect = .{ .x = 20, .y = 8, .w = 10, .h = 10 };
+    separate(&f, &g);
+    try t.expectEqual(@as(f64, 10), f.h);
+}
+
+test "selection rects of tall glyphs do not overlap" {
+    // Rows 10 pt apart, glyphs 12 pt tall: neighbors overlap by 2 pt.
+    const s = "ab\ncd\nef";
+    const chars = try t.allocator.alloc(Char, s.len);
+    var row: f64 = 0;
+    var col: f64 = 0;
+    for (s, 0..) |ch, i| {
+        if (ch == '\n') {
+            chars[i] = .{ .cp = '\n', .rect = chars[i - 1].rect };
+            row += 1;
+            col = 0;
+        } else {
+            chars[i] = .{ .cp = ch, .rect = .{ .x = col * 10, .y = row * 10, .w = 10, .h = 12 } };
+            col += 1;
+        }
+    }
+    var p = try PageText.init(t.allocator, chars);
+    defer p.deinit(t.allocator);
+    var rects: std.ArrayList(Rect) = .empty;
+    defer rects.deinit(t.allocator);
+    try p.selectionRects(t.allocator, 0, s.len - 1, &rects);
+    try t.expectEqual(@as(usize, 3), rects.items.len);
+    try t.expectEqual(@as(f64, 0), rects.items[0].y);
+    try t.expectEqual(@as(f64, 11), rects.items[0].y + rects.items[0].h);
+    try t.expectEqual(@as(f64, 11), rects.items[1].y);
+    try t.expectEqual(@as(f64, 21), rects.items[1].y + rects.items[1].h);
+    try t.expectEqual(@as(f64, 21), rects.items[2].y);
+    try t.expectEqual(@as(f64, 32), rects.items[2].y + rects.items[2].h);
+    // A highlight of the middle line alone stops at the same edges.
+    rects.clearRetainingCapacity();
+    try p.selectionRects(t.allocator, 3, 4, &rects);
+    try t.expectEqual(@as(f64, 11), rects.items[0].y);
+    try t.expectEqual(@as(f64, 21), rects.items[0].y + rects.items[0].h);
 }
