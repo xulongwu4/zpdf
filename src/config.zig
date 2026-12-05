@@ -71,6 +71,8 @@ pub const Settings = struct {
     zoom: Zoom = .width,
     smooth_scroll: bool = true,
     tabs_in_titlebar: bool = false,
+    /// Minimize, maximize and close buttons in the title bar.
+    window_buttons: bool = false,
     scroll_step: f64 = 64,
     highlight_color: [3]u8 = default_palette[0],
     underline_color: [3]u8 = .{ 0x3d, 0x8b, 0xfd },
@@ -122,6 +124,7 @@ pub const Option = enum {
     zoom,
     smooth_scroll,
     tabs_in_titlebar,
+    window_buttons,
     scroll_step,
     highlight_color,
     underline_color,
@@ -144,7 +147,7 @@ pub const Option = enum {
     }
 
     pub fn isBool(o: Option) bool {
-        return o == .recolor or o == .smooth_scroll or o == .tabs_in_titlebar;
+        return o == .recolor or o == .smooth_scroll or o == .tabs_in_titlebar or o == .window_buttons;
     }
 };
 
@@ -221,6 +224,7 @@ pub const Config = struct {
             const p: *bool = switch (o) {
                 .recolor => &st.recolor,
                 .smooth_scroll => &st.smooth_scroll,
+                .window_buttons => &st.window_buttons,
                 else => &st.tabs_in_titlebar,
             };
             if (negate or toggle) {
@@ -304,7 +308,7 @@ pub const Config = struct {
                 @memcpy(buf[0..name.len], name);
                 len.* = name.len;
             },
-            .recolor, .smooth_scroll, .tabs_in_titlebar => unreachable,
+            .recolor, .smooth_scroll, .tabs_in_titlebar, .window_buttons => unreachable,
         }
         return .{ .set = o };
     }
@@ -327,6 +331,7 @@ pub const Config = struct {
             .recolor => w.writeAll(if (st.recolor) "true" else "false"),
             .smooth_scroll => w.writeAll(if (st.smooth_scroll) "true" else "false"),
             .tabs_in_titlebar => w.writeAll(if (st.tabs_in_titlebar) "true" else "false"),
+            .window_buttons => w.writeAll(if (st.window_buttons) "true" else "false"),
             .zoom => switch (st.zoom) {
                 .width => w.writeAll("width"),
                 .page => w.writeAll("page"),
@@ -588,6 +593,11 @@ test "bool options" {
     try t.expect(!cfg.settings.smooth_scroll);
     _ = cfg.apply("set tabs-in-titlebar");
     try t.expect(cfg.settings.tabs_in_titlebar);
+    try t.expect(!cfg.settings.window_buttons);
+    try t.expectEqual(Effect{ .set = .window_buttons }, cfg.apply("set window-buttons"));
+    try t.expect(cfg.settings.window_buttons);
+    _ = cfg.apply("set window-buttons!");
+    try t.expect(!cfg.settings.window_buttons);
     try t.expectEqual(Effect{ .show = .recolor }, cfg.apply("set recolor?"));
     try t.expectEqual(Effect{ .show = .text_size }, cfg.apply("set text-size"));
 }

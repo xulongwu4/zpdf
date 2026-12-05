@@ -254,6 +254,7 @@ off.
 | `zoom` | `width`, `page` or a percentage such as `120%` | `width` |
 | `smooth-scroll` | boolean | on |
 | `tabs-in-titlebar` | boolean: with several tabs, show them in the title bar instead of in a row below it | off |
+| `window-buttons` | boolean: show minimize, maximize and close buttons at the right of the title bar | off |
 | `scroll-step` | pixels per `j` / `k` | 64 |
 
 Colors are `red`, `blue`, `green`, `black`, `orange`, `purple`, `yellow`, `white`, `gray`,

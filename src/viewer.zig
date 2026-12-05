@@ -275,6 +275,8 @@ pub const Viewer = struct {
     title_label: [*c]c.GtkWidget,
     /// Tab bar inside the title bar (`tabs-in-titlebar`); hidden otherwise.
     tab_area: [*c]c.GtkWidget,
+    /// Minimize, maximize and close (`window-buttons`); hidden otherwise.
+    win_controls: [*c]c.GtkWidget,
     running: bool = true,
 
     /// The pane commands act on: the focused pane, except while drawing,
@@ -396,7 +398,7 @@ pub const Viewer = struct {
         c.gtk_window_set_title(@ptrCast(win), "zpdf");
         c.gtk_window_set_default_size(@ptrCast(win), 960, 1080);
 
-        // Custom chrome: a draggable strip with the title, no buttons.
+        // Custom chrome: a draggable strip with the title; window buttons are optional.
         const handle = c.gtk_window_handle_new();
         c.gtk_widget_add_css_class(handle, "zp-titlebar");
         const label = c.gtk_label_new("zpdf");
@@ -409,6 +411,12 @@ pub const Viewer = struct {
         const title_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0);
         c.gtk_box_append(@ptrCast(title_box), label);
         c.gtk_box_append(@ptrCast(title_box), tab_area);
+        // A fixed layout, not the desktop's gtk-decoration-layout, which may
+        // hold only close.
+        const win_controls = c.gtk_window_controls_new(c.GTK_PACK_END);
+        c.gtk_window_controls_set_decoration_layout(@ptrCast(win_controls), ":minimize,maximize,close");
+        c.gtk_widget_set_visible(win_controls, 0);
+        c.gtk_box_append(@ptrCast(title_box), win_controls);
         c.gtk_window_handle_set_child(@ptrCast(handle), title_box);
         c.gtk_window_set_titlebar(@ptrCast(win), handle);
 
@@ -426,6 +434,7 @@ pub const Viewer = struct {
             .area = area,
             .title_label = label,
             .tab_area = tab_area,
+            .win_controls = win_controls,
             .font_css = c.gtk_css_provider_new(),
             .f_ui = null,
             .f_bold = null,
@@ -512,6 +521,7 @@ pub const Viewer = struct {
         v.text_style = .{ .font = st.text_font, .size = st.text_size, .color = st.text_color };
         v.pen_color = st.draw_color;
         v.pen_width = st.draw_width;
+        c.gtk_widget_set_visible(v.win_controls, @intFromBool(st.window_buttons));
         v.makeFonts();
     }
 
@@ -565,6 +575,7 @@ pub const Viewer = struct {
                     .draw_color => v.pen_color = st.draw_color,
                     .draw_width => v.pen_width = st.draw_width,
                     .ui_font, .mono_font => v.makeFonts(),
+                    .window_buttons => c.gtk_widget_set_visible(v.win_controls, @intFromBool(st.window_buttons)),
                     else => {},
                 }
                 v.showOption(o);
