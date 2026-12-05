@@ -250,6 +250,39 @@ pub const PageText = struct {
         }
         return n;
     }
+
+    /// Appends one box per line for each occurrence of `needle` (UTF-8).
+    /// Code points are compared after `fold`; any white space matches any other.
+    pub fn find(self: PageText, gpa: std.mem.Allocator, needle: []const u8, fold: *const fn (u21) u21, out: *std.ArrayList(Rect)) !void {
+        var q: std.ArrayList(u21) = .empty;
+        defer q.deinit(gpa);
+        const view = std.unicode.Utf8View.init(needle) catch return;
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| try q.append(gpa, fold(cp));
+        const n = q.items.len;
+        if (n == 0) return;
+        var s: usize = 0;
+        while (s + n <= self.chars.len) {
+            const hit = for (q.items, self.chars[s..][0..n]) |a, ch| {
+                const b = fold(ch.cp);
+                if (a != b and !(isSpace(a) and isSpace(b))) break false;
+            } else true;
+            if (!hit) {
+                s += 1;
+                continue;
+            }
+            var box: ?Rect = null;
+            for (s..s + n) |j| {
+                if (self.word(j)) box = unite(box, self.chars[j].rect);
+                const line_ends = j + 1 == s + n or self.line_of[j + 1] != self.line_of[j];
+                if (line_ends) if (box) |b| {
+                    try out.append(gpa, b);
+                    box = null;
+                };
+            }
+            s += n;
+        }
+    }
 };
 
 const t = std.testing;
@@ -293,6 +326,34 @@ test "word motions" {
     try t.expectEqual(@as(usize, 4), p.wordEnd(1));
     try t.expectEqual(@as(usize, 6), p.right(4));
     try t.expectEqual(@as(usize, 4), p.left(6));
+}
+
+fn asciiLower(cp: u21) u21 {
+    return if (cp < 128) std.ascii.toLower(@intCast(cp)) else cp;
+}
+
+fn identity(cp: u21) u21 {
+    return cp;
+}
+
+test "find matches per line, folded and across line breaks" {
+    var p = try grid("Ab cd\nab");
+    defer p.deinit(t.allocator);
+    var out: std.ArrayList(Rect) = .empty;
+    defer out.deinit(t.allocator);
+    try p.find(t.allocator, "ab", asciiLower, &out);
+    try t.expectEqual(@as(usize, 2), out.items.len);
+    try t.expectEqual(@as(f64, 20), out.items[1].y);
+    out.clearRetainingCapacity();
+    try p.find(t.allocator, "ab", identity, &out);
+    try t.expectEqual(@as(usize, 1), out.items.len);
+    try t.expectEqual(@as(f64, 20), out.items[0].y);
+    out.clearRetainingCapacity();
+    // The newline matches the space; one box on each line.
+    try p.find(t.allocator, "d a", identity, &out);
+    try t.expectEqual(@as(usize, 2), out.items.len);
+    try t.expectEqual(Rect{ .x = 40, .y = 0, .w = 10, .h = 12 }, out.items[0]);
+    try t.expectEqual(Rect{ .x = 0, .y = 20, .w = 10, .h = 12 }, out.items[1]);
 }
 
 test "line motions" {

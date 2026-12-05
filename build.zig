@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     });
     c.linkSystemLibrary("gtk4", .{});
     c.linkSystemLibrary("poppler-glib", .{});
+    c.linkSystemLibrary("ddjvuapi", .{});
 
     const exe = b.addExecutable(.{
         .name = "zpdf",

@@ -1,4 +1,5 @@
 //! Thin Poppler wrapper: open, render, search, links, outline, text, annotations.
+//! DjVu files are drawn with djvulibre (see `djvu.zig`) over blank poppler pages.
 
 const std = @import("std");
 const c = @import("c");
@@ -7,6 +8,8 @@ const text_mod = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const inkgeo = @import("ink.zig");
+const djvu = @import("djvu.zig");
+const pdfgen = @import("pdfgen.zig");
 
 const default_settings: config.Settings = .{};
 /// User settings (colors, author, free-text fonts); the viewer points this
@@ -332,6 +335,48 @@ fn applyStyle(obj: *c.PopplerAnnot, st: TextStyle) void {
     c.poppler_annot_set_border_width(obj, 0);
 }
 
+fn sameCase(cp: u21) u21 {
+    return cp;
+}
+
+fn lowerCase(cp: u21) u21 {
+    return std.math.cast(u21, c.g_unichar_tolower(cp)) orelse cp;
+}
+
+/// Whether `file` starts with a DjVu header ("AT&TFORM", a length, "DJV").
+fn isDjvu(file: anytype) bool {
+    const in = c.g_file_read(file, null, null);
+    if (in == null) return false;
+    defer c.g_object_unref(in);
+    var head: [16]u8 = undefined;
+    var n: usize = 0;
+    if (c.g_input_stream_read_all(@ptrCast(in), &head, head.len, &n, null, null) == 0 or n < head.len) return false;
+    return std.mem.eql(u8, head[0..8], "AT&TFORM") and std.mem.eql(u8, head[12..15], "DJV");
+}
+
+/// Opens the local file behind `file` with djvulibre.
+fn openDjvu(gpa: std.mem.Allocator, file: anytype, err_buf: []u8) !djvu.File {
+    const p = c.g_file_get_path(file);
+    defer c.g_free(p);
+    if (p == null) {
+        _ = std.fmt.bufPrint(err_buf, "DjVu files must be local\x00", .{}) catch {};
+        return error.OpenFailed;
+    }
+    return djvu.File.open(gpa, p, err_buf);
+}
+
+/// A poppler document of blank pages sized like `dj`'s.
+fn blankDoc(gpa: std.mem.Allocator, dj: *const djvu.File, gerr: *[*c]c.GError) !?*c.PopplerDocument {
+    const sizes = try gpa.alloc(layout.Size, dj.pages.len);
+    defer gpa.free(sizes);
+    for (sizes, 0..) |*s, i| s.* = dj.size(i);
+    const pdf = try pdfgen.blank(gpa, sizes);
+    defer gpa.free(pdf);
+    const bytes = c.g_bytes_new(pdf.ptr, pdf.len);
+    defer c.g_bytes_unref(bytes);
+    return c.poppler_document_new_from_bytes(bytes, null, gerr);
+}
+
 /// Mirror of `struct _PopplerDest`; translate-c makes it opaque because of
 /// its trailing bitfields (`change_left:1, change_top:1, change_zoom:1`).
 const Dest = extern struct {
@@ -354,12 +399,23 @@ pub const Document = struct {
     path: [:0]u8,
     title: [:0]u8,
     outline: []OutlineEntry,
+    /// The DjVu file whose pages are shown, or null for a PDF. `doc` then
+    /// has blank pages of the same sizes, which hold the annotations.
+    djvu: ?djvu.File = null,
 
     pub fn open(gpa: std.mem.Allocator, path: [*:0]const u8, err_buf: []u8) !Document {
         const file = c.g_file_new_for_commandline_arg(path);
         defer c.g_object_unref(file);
         var gerr: [*c]c.GError = null;
-        const doc = c.poppler_document_new_from_gfile(file, null, null, &gerr) orelse {
+        // A DjVu file opens as a blank PDF of the same page sizes, which
+        // holds the annotations; its pages are drawn from the DjVu file.
+        var dj: ?djvu.File = null;
+        errdefer if (dj) |*d| d.deinit(gpa);
+        const opened = if (isDjvu(file)) blk: {
+            dj = try openDjvu(gpa, file, err_buf);
+            break :blk try blankDoc(gpa, &dj.?, &gerr);
+        } else c.poppler_document_new_from_gfile(file, null, null, &gerr);
+        const doc = opened orelse {
             const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
             _ = std.fmt.bufPrint(err_buf, "{s}\x00", .{msg}) catch {};
             if (gerr) |e| c.g_error_free(e);
@@ -407,8 +463,9 @@ pub const Document = struct {
             .path = path_z,
             .title = title,
             .outline = &.{},
+            .djvu = dj,
         };
-        self.outline = self.loadOutline() catch &.{};
+        self.outline = (if (self.djvu) |*d| d.outline(gpa) else self.loadOutline()) catch &.{};
         return self;
     }
 
@@ -420,6 +477,7 @@ pub const Document = struct {
         self.gpa.free(self.outline);
         for (self.pages) |p| c.g_object_unref(p);
         c.g_object_unref(self.doc);
+        if (self.djvu) |*d| d.deinit(self.gpa);
         self.gpa.free(self.pages);
         self.gpa.free(self.sizes);
         self.gpa.free(self.path);
@@ -443,6 +501,10 @@ pub const Document = struct {
         c.cairo_set_source_rgb(cr, 1, 1, 1);
         defer c.cairo_destroy(cr);
         c.cairo_paint(cr);
+        if (self.djvu) |*d| {
+            c.cairo_surface_flush(surf);
+            if (d.render(i, c.cairo_image_surface_get_data(surf), w, h, c.cairo_image_surface_get_stride(surf))) c.cairo_surface_mark_dirty(surf);
+        }
         c.cairo_scale(cr, scale, scale);
         // Poppler draws highlights with rounded ends; they are drawn
         // square-ended here or by the viewer instead.
@@ -503,6 +565,15 @@ pub const Document = struct {
     }
 
     pub fn search(self: *Document, i: usize, query: [*:0]const u8, case_sensitive: bool, out: *std.ArrayList(Match)) !void {
+        if (self.djvu != null) {
+            var pt = try self.pageText(i);
+            defer pt.deinit(self.gpa);
+            var rects: std.ArrayList(layout.Rect) = .empty;
+            defer rects.deinit(self.gpa);
+            try pt.find(self.gpa, std.mem.span(query), if (case_sensitive) sameCase else lowerCase, &rects);
+            for (rects.items) |r| try out.append(self.gpa, .{ .page = i, .rect = r });
+            return;
+        }
         var flags: c.PopplerFindFlags = c.POPPLER_FIND_DEFAULT;
         if (case_sensitive) flags |= c.POPPLER_FIND_CASE_SENSITIVE;
         const list = c.poppler_page_find_text_with_options(self.pages[i], query, flags);
@@ -684,8 +755,38 @@ pub const Document = struct {
         return out;
     }
 
+    /// `markupText` for DjVu pages: the glyphs whose centers lie in each
+    /// quadrilateral.
+    fn djvuMarkupText(self: *Document, i: usize, obj: *c.PopplerAnnot) ![:0]u8 {
+        const rects = try self.quadRects(i, obj);
+        defer if (rects.len > 0) self.gpa.free(rects);
+        var pt = try self.pageText(i);
+        defer pt.deinit(self.gpa);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        var piece: std.ArrayList(u8) = .empty;
+        defer piece.deinit(self.gpa);
+        for (rects) |r| {
+            piece.clearRetainingCapacity();
+            for (pt.chars) |ch| {
+                const cx = ch.rect.x + ch.rect.w / 2;
+                const cy = ch.rect.y + ch.rect.h / 2;
+                if (cx < r.x or cx > r.x + r.w or cy < r.y or cy > r.y + r.h) continue;
+                var enc: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(if (ch.cp == '\n') ' ' else ch.cp, &enc) catch continue;
+                try piece.appendSlice(self.gpa, enc[0..len]);
+            }
+            const s = std.mem.trim(u8, piece.items, " ");
+            if (s.len == 0) continue;
+            if (buf.items.len > 0) try buf.append(self.gpa, ' ');
+            try buf.appendSlice(self.gpa, s);
+        }
+        return self.gpa.dupeSentinel(u8, buf.items, 0);
+    }
+
     /// Text covered by the quadrilaterals of a text-markup annotation.
     fn markupText(self: *Document, i: usize, obj: *c.PopplerAnnot) ![:0]u8 {
+        if (self.djvu != null) return self.djvuMarkupText(i, obj);
         const h = self.sizes[i].h;
         const quads = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(obj));
         defer if (quads != null) {
@@ -725,6 +826,7 @@ pub const Document = struct {
 
     /// Glyph boxes of page `i` (top-left points).
     pub fn pageText(self: *Document, i: usize) !text_mod.PageText {
+        if (self.djvu) |*d| return text_mod.PageText.init(self.gpa, try d.pageText(self.gpa, i));
         const raw = c.poppler_page_get_text(self.pages[i]);
         defer c.g_free(raw);
         var rects: [*c]c.PopplerRectangle = null;
@@ -1139,6 +1241,10 @@ pub const Document = struct {
 
     /// Writes the document with its annotations to `path` (atomically via a temp file).
     pub fn save(self: *Document, path: [*:0]const u8, err_buf: []u8) !void {
+        if (self.djvu != null) {
+            _ = std.fmt.bufPrint(err_buf, "annotations cannot be written into a DjVu file; they stay in the zpdf store\x00", .{}) catch {};
+            return error.SaveFailed;
+        }
         var tmp_buf: [4096]u8 = undefined;
         const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.zpdf-tmp", .{std.mem.span(path)}, 0) catch return error.NameTooLong;
         const tmp_file = c.g_file_new_for_path(tmp.ptr);

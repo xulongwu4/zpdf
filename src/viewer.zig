@@ -1188,9 +1188,12 @@ pub const Viewer = struct {
         const dialog = c.gtk_file_dialog_new();
         c.gtk_file_dialog_set_title(dialog, "Open document");
         const filter = c.gtk_file_filter_new();
-        c.gtk_file_filter_set_name(filter, "PDF documents");
+        c.gtk_file_filter_set_name(filter, "PDF and DjVu documents");
         c.gtk_file_filter_add_mime_type(filter, "application/pdf");
         c.gtk_file_filter_add_suffix(filter, "pdf");
+        c.gtk_file_filter_add_mime_type(filter, "image/vnd.djvu");
+        c.gtk_file_filter_add_suffix(filter, "djvu");
+        c.gtk_file_filter_add_suffix(filter, "djv");
         c.gtk_file_dialog_set_default_filter(dialog, filter);
         c.g_object_unref(filter);
         c.gtk_file_dialog_open(dialog, @ptrCast(v.window), null, &onOpenDone, v);
@@ -4476,7 +4479,7 @@ fn hashFile(path: [*:0]const u8) ?[64]u8 {
 }
 
 /// Expands a leading `~/` and adds the sentinel.
-/// Directories and PDF files whose names complete `word`: `word`'s
+/// Directories and PDF and DjVu files whose names complete `word`: `word`'s
 /// directory part plus the name, with a trailing '/' on directories.
 fn listFiles(a: std.mem.Allocator, word: []const u8) ![]const []const u8 {
     const slash = if (std.mem.lastIndexOfScalar(u8, word, '/')) |i| i + 1 else 0;
@@ -4495,12 +4498,17 @@ fn listFiles(a: std.mem.Allocator, word: []const u8) ![]const []const u8 {
         if (name[0] == '.' and (base.len == 0 or base[0] != '.')) continue;
         const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
         const is_dir = c.g_file_test(full.ptr, c.G_FILE_TEST_IS_DIR) != 0;
-        if (!is_dir and !std.ascii.endsWithIgnoreCase(name, ".pdf")) continue;
+        if (!is_dir and !isDocName(name)) continue;
         try out.append(a, try std.fmt.allocPrint(a, "{s}{s}{s}", .{ dir_part, name, if (is_dir) "/" else "" }));
         if (out.items.len >= 1000) break;
     }
     std.mem.sort([]const u8, out.items, {}, lessStr);
     return out.items;
+}
+
+fn isDocName(name: []const u8) bool {
+    for ([_][]const u8{ ".pdf", ".djvu", ".djv" }) |ext| if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
+    return false;
 }
 
 /// `system` and the installed font families (only monospace ones when

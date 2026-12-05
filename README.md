@@ -1,12 +1,12 @@
 # zpdf
 
-A small, keyboard-driven PDF reader written in Zig, using GTK4 and poppler-glib.
+A small, keyboard-driven PDF and DjVu reader written in Zig, using GTK4, poppler-glib and djvulibre.
 It does not use libadwaita. The dark chrome is drawn with its own CSS and cairo.
 
 ## Requirements
 
 - Zig 0.17
-- GTK 4 and poppler-glib development packages, found through pkg-config
+- GTK 4, poppler-glib and djvulibre (`ddjvuapi`) development packages, found through pkg-config
 
 ## Build and run
 
@@ -68,7 +68,7 @@ Thumbnails show annotations (including unsaved ones) and follow dark mode.
 `zpdf --thumbnail SIZE INPUT OUTPUT` writes a PNG of the first page whose longer side is SIZE
 pixels. It needs no display. `zig build` also installs `share/thumbnailers/zpdf.thumbnailer`, which
 tells file managers that follow the freedesktop thumbnailer spec (Nautilus, Nemo, Thunar with
-tumbler) to use it for PDFs. To use it, install zpdf so that `zpdf` is on `PATH`:
+tumbler) to use it for PDF and DjVu files. To use it, install zpdf so that `zpdf` is on `PATH`:
 
 ```sh
 zig build -Doptimize=ReleaseSafe --prefix ~/.local
@@ -195,6 +195,10 @@ the PDF itself, so it needs `:w`. A filled dot after the file name (and in the t
 are such unsaved changes. Closing the last pane of a changed file, `o`, `R` and closing the
 window warn once; repeat the command or add `!` to discard.
 
+DjVu files open like PDFs: pages, text selection, search, outline, thumbnails and all annotation
+kinds work. zpdf cannot write annotations into a DjVu file, so they stay in the store and `:w`
+reports an error. Links inside DjVu pages are not supported.
+
 ## Configuration
 
 zpdf reads `$XDG_CONFIG_HOME/zpdf/zpdfrc` (usually `~/.config/zpdf/zpdfrc`) at startup. The file
@@ -271,7 +275,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 
 ## Commands (`:`)
 
-Press `Tab` on the command line to complete the word before the cursor: command names, `:set` options and their values, `:map` actions, and paths after `:open`, `:tabnew`, `:sp`, `:vs` and `:w` (directories and PDF files). The first `Tab` fills in the part all matches share; further presses cycle through the matches, which are listed above the status bar. `Shift+Tab` cycles backwards.
+Press `Tab` on the command line to complete the word before the cursor: command names, `:set` options and their values, `:map` actions, and paths after `:open`, `:tabnew`, `:sp`, `:vs` and `:w` (directories, PDF and DjVu files). The first `Tab` fills in the part all matches share; further presses cycle through the matches, which are listed above the status bar. `Shift+Tab` cycles backwards.
 
 | Command | Action |
 |---|---|
@@ -296,6 +300,8 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/main.zig` | entry point and main loop |
 | `src/viewer.zig` | window, tabs and panes, drawing, modes, input dispatch, render cache |
 | `src/document.zig` | poppler wrapper: pages, rendering, search, links, outline, annotations, save |
+| `src/djvu.zig` | djvulibre wrapper: DjVu page sizes, rendering, hidden text, outline |
+| `src/pdfgen.zig` | blank PDF whose pages hold a DjVu document's annotations |
 | `src/text.zig` | page text model: cursor motions and selection rectangles |
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |

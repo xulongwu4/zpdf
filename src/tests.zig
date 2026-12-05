@@ -9,4 +9,5 @@ test {
     _ = @import("ink.zig");
     _ = @import("store.zig");
     _ = @import("thumbs.zig");
+    _ = @import("pdfgen.zig");
 }
