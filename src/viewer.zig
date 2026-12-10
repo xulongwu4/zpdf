@@ -4117,8 +4117,18 @@ pub const Viewer = struct {
             rx -= drawRight(cr, p, v.f_mono, rx, mid, theme.fg) + 18;
             if (v.p.matches.items.len > 0) {
                 var mbuf: [48]u8 = undefined;
-                const s = std.fmt.bufPrint(&mbuf, "\u{2315} {d}/{d}", .{ (v.p.match_idx orelse 0) + 1, v.p.matches.items.len }) catch "";
-                rx -= drawRight(cr, s, v.f_ui, rx, mid, theme.match) + 18;
+                const s = std.fmt.bufPrint(&mbuf, "{d} / {d}", .{ (v.p.match_idx orelse 0) + 1, v.p.matches.items.len }) catch "";
+                rx -= drawRight(cr, s, v.f_mono, rx, mid, theme.match) + 7;
+                // Magnifier icon, drawn so it sits on the text's center line.
+                c.cairo_new_path(cr);
+                c.cairo_arc(cr, rx - 6.5, mid - 1, 4, 0, 2 * pi);
+                c.cairo_move_to(cr, rx - 3.7, mid + 1.8);
+                c.cairo_line_to(cr, rx - 0.5, mid + 5);
+                setColor(cr, theme.match, 1);
+                c.cairo_set_line_width(cr, 1.5);
+                c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+                c.cairo_stroke(cr);
+                rx -= 11 + 18;
             }
             if (v.dark) rx -= drawRight(cr, "dark", v.f_ui, rx, mid, theme.accent) + 18;
         }
