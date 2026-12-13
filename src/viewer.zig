@@ -101,6 +101,7 @@ const LinkPreview = struct {
     target: docmod.Target,
     keyboard: bool,
     surface: ?*c.cairo_surface_t = null,
+    image_size: L.Size = .{ .w = 0, .h = 0 },
 };
 
 const AnnotRef = struct { page: usize, idx: usize };
@@ -3032,8 +3033,16 @@ pub const Viewer = struct {
         const space = @max(anchor.y, v.p.vh - anchor.y - anchor.h);
         if (link.target == .page and v.p.vw > 40 and space > 68) {
             const dest = link.target.page;
-            const crop = L.previewCrop(l.lay.sizes[dest.index], dest.top, @min(720, v.p.vw - 40), @min(320, space - 68));
-            v.preview.?.surface = v.renderCrop(l, dest.index, crop.scale, 0, crop.y, @intFromFloat(@ceil(crop.w)), @intFromFloat(@ceil(crop.h)));
+            const size = l.lay.sizes[dest.index];
+            const crop = L.previewCrop(size, dest.top, @min(720, v.p.vw - 40), @min(320, space - 68));
+            const density = @min(v.device_scale, 4096 / (@max(size.w, size.h) * crop.scale));
+            const w: c_int = @intFromFloat(@ceil(crop.w * density));
+            const h: c_int = @intFromFloat(@ceil(crop.h * density));
+            if (v.renderCrop(l, dest.index, crop.scale * density, 0, crop.y * density, w, h)) |sf| {
+                c.cairo_surface_set_device_scale(sf, density, density);
+                v.preview.?.surface = sf;
+                v.preview.?.image_size = .{ .w = crop.w, .h = crop.h };
+            }
         }
         v.queueDraw();
     }
@@ -3601,8 +3610,6 @@ pub const Viewer = struct {
             .page => |p| std.fmt.bufPrint(&buf, "Page {d}", .{p.index + 1}) catch return,
             .uri => |u| u,
         };
-        const img_w: f64 = if (preview.surface) |sf| @floatFromInt(c.cairo_image_surface_get_width(sf)) else 0;
-        const img_h: f64 = if (preview.surface) |sf| @floatFromInt(c.cairo_image_surface_get_height(sf)) else 0;
         const lay = wrapLayout(cr, title, v.f_ui, @min(456, w - 40), 3) orelse return;
         defer c.g_object_unref(lay);
         var tw: c_int = 0;
@@ -3610,8 +3617,8 @@ pub const Viewer = struct {
         c.pango_layout_get_pixel_size(lay, &tw, &th);
         const header = @as(f64, @floatFromInt(th)) + 20;
         const card = L.previewRect(preview.anchor, .{
-            .w = @max(img_w, @as(f64, @floatFromInt(tw))) + 24,
-            .h = if (preview.surface != null) header + img_h + 8 else header,
+            .w = @max(preview.image_size.w, @as(f64, @floatFromInt(tw))) + 24,
+            .h = if (preview.surface != null) header + preview.image_size.h + 8 else header,
         }, w, h);
         cardBg(cr, card.x, card.y, card.w, card.h, 10);
         setColor(cr, theme.fg, 1);
