@@ -117,8 +117,13 @@ pub const PreviewCrop = struct {
     }
 };
 
+pub const PreviewCaption = struct {
+    rect: Rect,
+    body_above: bool,
+};
+
 /// Use the source pane's scale even when only a slice of the page fits.
-pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption: ?Rect, space: Size) PreviewCrop {
+pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption: ?PreviewCaption, space: Size) PreviewCrop {
     const limit: f64 = if (caption != null) 480 else 320;
     const w = @min(space.w, page.w * scale);
     const h = @min(space.h, page.h * scale, limit * @max(1, scale / ppu_100));
@@ -128,13 +133,18 @@ pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption: ?Rect
         .max_x = page.w * scale - w,
         .max_y = page.h * scale - h,
     };
-    // Keep the caption near the bottom unless its start would be clipped.
     var y = (top orelse 0) * scale - 24;
     var x = (left orelse 0) * scale - 12;
-    if (caption) |c| {
+    if (caption) |cap| {
+        const c = cap.rect;
         // A PDF anchor may follow the label. Center the caption if it fits.
         x = c.x * scale - @max(12, (w - c.w * scale) / 2);
-        y = @min(y, (c.y + c.h) * scale + 12 - h);
+        // Leave the rest of the crop on the side containing the figure or rows.
+        if (cap.body_above) {
+            y = @min(y, (c.y + c.h) * scale + 12 - h);
+        } else {
+            y = c.y * scale - std.math.clamp(h - c.h * scale, 0, 24);
+        }
     }
     crop.scrollBy(x, y);
     return crop;
@@ -192,14 +202,25 @@ test "link preview inherits pane zoom and clamps both axes" {
     try t.expectEqual(5800, edge.y);
 }
 
+test "a table below its caption uses the taller crop without scrolling above it" {
+    const page: Size = .{ .w = 600, .h = 1000 };
+    const caption: PreviewCaption = .{ .rect = .{ .x = 100, .y = 300, .w = 200, .h = 12 }, .body_above = false };
+    const crop = previewCrop(page, 1, null, 295, caption, .{ .w = 600, .h = 600 });
+    try t.expectEqual(480, crop.h);
+    try t.expectEqual(276, crop.y);
+    const small = previewCrop(page, 1, null, 295, caption, .{ .w = 600, .h = 18 });
+    try t.expect(small.y <= 300 and small.y + small.h >= 312);
+}
+
 test "figure preview leaves room above the caption without losing its start" {
     const page: Size = .{ .w = 600, .h = 1000 };
     const space: Size = .{ .w = 600, .h = 700 };
-    const caption: Rect = .{ .x = 300, .y = 600, .w = 150, .h = 30 };
+    const caption: PreviewCaption = .{ .rect = .{ .x = 300, .y = 600, .w = 150, .h = 30 }, .body_above = true };
     const figure = previewCrop(page, 1, null, 600, caption, space);
     try t.expectEqual(480, figure.h);
     try t.expectEqual(630 + 12, figure.y + figure.h);
-    try t.expectEqual(0, previewCrop(page, 1, null, 50, .{ .x = 0, .y = 50, .w = 200, .h = 20 }, space).y);
+    const first: PreviewCaption = .{ .rect = .{ .x = 0, .y = 50, .w = 200, .h = 20 }, .body_above = true };
+    try t.expectEqual(0, previewCrop(page, 1, null, 50, first, space).y);
     try t.expectEqual(320, previewCrop(page, 1, null, 600, null, space).h);
     const small = previewCrop(page, 0.5, null, 600, caption, .{ .w = 300, .h = 36 });
     try t.expect(small.y <= 300 and small.y + small.h >= 300);

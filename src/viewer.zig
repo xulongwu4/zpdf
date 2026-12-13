@@ -3056,9 +3056,9 @@ pub const Viewer = struct {
         if (link.target == .page and max_w > 0 and max_h > 0) {
             const dest = link.target.page;
             const size = l.lay.sizes[dest.index];
-            var caption: ?L.Rect = null;
+            var caption: ?L.PreviewCaption = null;
             if (dest.top) |top| {
-                if (v.pageText(l, dest.index)) |pt| caption = pt.figureCaption(top);
+                if (v.pageText(l, dest.index)) |pt| caption = pt.previewCaption(top);
             }
             const scale = l.lay.ppu;
             const crop = L.previewCrop(size, scale, dest.left, dest.top, caption, .{ .w = max_w, .h = max_h });

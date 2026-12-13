@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Rect = @import("layout.zig").Rect;
+const PreviewCaption = @import("layout.zig").PreviewCaption;
 
 /// One code point of the page text and its box in top-left page points.
 pub const Char = struct { rect: Rect, cp: u21 };
@@ -39,18 +40,32 @@ fn unite(a: ?Rect, b: Rect) Rect {
     return .{ .x = x, .y = y, .w = @max(r.x + r.w, b.x + b.w) - x, .h = @max(r.y + r.h, b.y + b.h) - y };
 }
 
-fn figureLabel(chars: []const Char) bool {
-    for ([_][]const u8{ "figure", "fig.", "fig" }) |label| {
+const CaptionKind = enum { figure, table };
+
+fn captionLabel(chars: []const Char) ?CaptionKind {
+    for ([_][]const u8{ "figure", "fig.", "fig", "table", "tab." }) |label| {
         if (chars.len <= label.len) continue;
         for (label, chars[0..label.len]) |letter, ch| {
             if (asciiLower(ch.cp) != letter) break;
         } else {
             var i = label.len;
             while (i < chars.len and isSpace(chars[i].cp)) i += 1;
-            return i < chars.len and chars[i].cp >= '0' and chars[i].cp <= '9';
+            if (i == chars.len) return null;
+            const table = label[0] == 't';
+            if (chars[i].cp >= '0' and chars[i].cp <= '9') return if (table) .table else .figure;
+            // Some papers use Roman numerals, e.g. TABLE IV.
+            if (table and i > label.len) {
+                const start = i;
+                while (i < chars.len) : (i += 1) switch (chars[i].cp) {
+                    'I', 'V', 'X', 'L', 'C', 'D', 'M' => {},
+                    else => break,
+                };
+                if (i > start and (i == chars.len or isSpace(chars[i].cp) or chars[i].cp == '.' or chars[i].cp == ':')) return .table;
+            }
+            return null;
         }
     }
-    return false;
+    return null;
 }
 
 pub const PageText = struct {
@@ -93,24 +108,76 @@ pub const PageText = struct {
         gpa.free(self.line_of);
     }
 
-    /// A link can land just above a caption rather than on the figure itself.
-    pub fn figureCaption(self: PageText, top: f64) ?Rect {
+    const Neighbor = struct {
+        gap: f64 = std.math.inf(f64),
+        cells: bool = false,
+    };
+
+    /// Look for cells in the nearest row on one side of the caption.
+    fn tableNeighbor(self: PageText, caption: Rect, above: bool) Neighbor {
+        var neighbor: Neighbor = .{};
+        var first: ?Line = null;
+        for (self.lines) |line| {
+            const r = line.rect;
+            const gap = if (above) caption.y - (r.y + r.h) else r.y - (caption.y + caption.h);
+            if (gap < 0 or gap > 3 * caption.h) continue;
+            if (r.x >= caption.x + caption.w or r.x + r.w <= caption.x) continue;
+            if (line.end == line.start + 1 and isSpace(self.chars[line.start].cp)) continue;
+
+            // Poppler may return each cell as a line on the same baseline.
+            if (first) |prev| {
+                const p = prev.rect;
+                if (@abs(p.y - r.y) < caption.h / 2 and (p.x + p.w <= r.x or r.x + r.w <= p.x)) {
+                    neighbor.cells = true;
+                    continue;
+                }
+            }
+            if (gap < neighbor.gap) {
+                neighbor = .{ .gap = gap };
+                first = line;
+            }
+        }
+
+        // Or it may merge the cells into one line with large gaps.
+        const line = first orelse return neighbor;
+        var end = line.rect.x;
+        for (self.chars[line.start..line.end]) |ch| {
+            if (isSpace(ch.cp)) continue;
+            if (end >= caption.x and ch.rect.x <= caption.x + caption.w and ch.rect.x - end >= line.rect.h)
+                neighbor.cells = true;
+            end = ch.rect.x + ch.rect.w;
+        }
+        return neighbor;
+    }
+
+    /// A link can land just above the caption instead of on the figure or table.
+    pub fn previewCaption(self: PageText, top: f64) ?PreviewCaption {
         for (self.lines, 0..) |line, i| {
             const r = line.rect;
             // Check both columns, but don't reach past the next line.
             if (r.y + r.h <= top or r.y > top + @min(r.h, 16)) continue;
             // Poppler can merge two columns into one line of text.
-            var start: ?f64 = null;
+            var kind: ?CaptionKind = null;
+            var x: f64 = 0;
             var end: f64 = -std.math.inf(f64);
             for (self.chars[line.start..line.end], line.start..) |ch, j| {
                 if (isSpace(ch.cp)) continue;
                 if (ch.rect.x - end >= r.h) {
-                    if (start != null) break;
-                    if (figureLabel(self.chars[j..line.end])) start = ch.rect.x;
+                    if (kind != null) break;
+                    kind = captionLabel(self.chars[j..line.end]);
+                    x = ch.rect.x;
                 }
                 end = ch.rect.x + ch.rect.w;
             }
-            const x = start orelse continue;
+            const label = kind orelse continue;
+            var rect: Rect = .{ .x = x, .y = r.y, .w = end - x, .h = r.h };
+            if (label == .table) {
+                const above = self.tableNeighbor(rect, true);
+                const below = self.tableNeighbor(rect, false);
+                // Prefer cells to prose, then the closer line. Ties favor rows below.
+                const body_above = if (above.cells != below.cells) above.cells else above.gap < below.gap;
+                if (!body_above) return .{ .rect = rect, .body_above = false };
+            }
 
             // Include up to three continuation lines, stopping at a gap or column change.
             var bottom = r.y + r.h;
@@ -120,7 +187,8 @@ pub const PageText = struct {
                 if (b.x >= r.x + r.w or b.x + b.w <= r.x) break;
                 bottom = b.y + b.h;
             }
-            return .{ .x = x, .y = r.y, .w = end - x, .h = bottom - r.y };
+            rect.h = bottom - r.y;
+            return .{ .rect = rect, .body_above = true };
         }
         return null;
     }
@@ -352,23 +420,58 @@ fn grid(s: []const u8) !PageText {
     return PageText.init(t.allocator, chars);
 }
 
+test "table preview favors the nearer rows and defaults to below" {
+    var p = try grid("Table 1: top\nA  12\nB  23\nTab. 2: bottom\n\nParagraph");
+    defer p.deinit(t.allocator);
+    try t.expect(!p.previewCaption(0).?.body_above);
+    try t.expect(p.previewCaption(55).?.body_above);
+
+    var tie = try grid("Prose\nTABLE IV. Results\nRows");
+    defer tie.deinit(t.allocator);
+    try t.expect(!tie.previewCaption(20).?.body_above);
+    tie.lines[2].rect.x = 300; // Ignore the adjacent column.
+    try t.expect(tie.previewCaption(20).?.body_above);
+}
+
+test "cell gaps distinguish rows from a wrapped table caption" {
+    var p = try grid("Run   Count\nA     21\nTable 3: long\ncaption\n\nBody");
+    defer p.deinit(t.allocator);
+    const cap = p.previewCaption(40).?;
+    try t.expect(cap.body_above);
+    try t.expectEqual(32, cap.rect.h);
+}
+
+test "Poppler can return each cell as a separate line at the same height" {
+    var p = try grid("Run\n21\nTABLE II: long\ncaption");
+    defer p.deinit(t.allocator);
+    p.lines[1].rect.y = 0;
+    p.lines[1].rect.x = 80;
+    try t.expect(p.previewCaption(40).?.body_above);
+}
+
+test "ordinary headings are not table captions" {
+    var p = try grid("Table of contents\nTabular data\nTable Index");
+    defer p.deinit(t.allocator);
+    for (p.lines) |line| try t.expectEqual(null, p.previewCaption(line.rect.y));
+}
+
 test "figure captions match a numbered label near the link destination" {
     var p = try grid("Heading\n Figure 12: plot\ncontinued\n\nBody");
     defer p.deinit(t.allocator);
-    try t.expectEqual(null, p.figureCaption(0));
-    try t.expectEqual(null, p.figureCaption(6)); // Inside the heading, not the next line.
-    try t.expectEqual(32, p.figureCaption(15).?.h);
-    try t.expectEqual(32, p.figureCaption(22).?.h);
-    try t.expectEqual(null, p.figureCaption(75));
+    try t.expectEqual(null, p.previewCaption(0));
+    try t.expectEqual(null, p.previewCaption(6)); // Inside the heading, not the next line.
+    try t.expectEqual(32, p.previewCaption(15).?.rect.h);
+    try t.expectEqual(32, p.previewCaption(22).?.rect.h);
+    try t.expectEqual(null, p.previewCaption(75));
 
     var short = try grid("  FIG. 2. Result");
     defer short.deinit(t.allocator);
-    try t.expectEqual(12, short.figureCaption(0).?.h);
+    try t.expectEqual(12, short.previewCaption(0).?.rect.h);
     var other = try grid("Figurative language\nTable 1\n\nFigure 4: far below");
     defer other.deinit(t.allocator);
-    try t.expectEqual(null, other.figureCaption(0));
-    try t.expectEqual(null, other.figureCaption(20));
-    try t.expectEqual(null, other.figureCaption(33));
+    try t.expectEqual(null, other.previewCaption(0));
+    try t.expectEqual(20, other.previewCaption(20).?.rect.y);
+    try t.expectEqual(null, other.previewCaption(33));
 }
 
 test "figure caption can follow body text at the same height in another column" {
@@ -376,15 +479,15 @@ test "figure caption can follow body text at the same height in another column" 
     defer p.deinit(t.allocator);
     p.lines[1].rect.x = 240;
     p.lines[1].rect.y = 0;
-    try t.expectEqual(12, p.figureCaption(0).?.h);
+    try t.expectEqual(12, p.previewCaption(0).?.rect.h);
 }
 
 test "a wide column gap can precede a caption on a merged line" {
     var p = try grid("Body Figure 3: caption");
     defer p.deinit(t.allocator);
-    try t.expectEqual(null, p.figureCaption(0));
+    try t.expectEqual(null, p.previewCaption(0));
     for (p.chars[5..]) |*ch| ch.rect.x += 30;
-    const caption = p.figureCaption(0).?;
+    const caption = p.previewCaption(0).?.rect;
     try t.expectEqual(80, caption.x);
     try t.expectEqual(170, caption.w);
 }
