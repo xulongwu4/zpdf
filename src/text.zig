@@ -40,14 +40,12 @@ fn unite(a: ?Rect, b: Rect) Rect {
 }
 
 fn figureLabel(chars: []const Char) bool {
-    var i: usize = 0;
-    while (i < chars.len and isSpace(chars[i].cp)) i += 1;
     for ([_][]const u8{ "figure", "fig.", "fig" }) |label| {
-        if (chars.len - i <= label.len) continue;
-        for (label, chars[i..][0..label.len]) |letter, ch| {
+        if (chars.len <= label.len) continue;
+        for (label, chars[0..label.len]) |letter, ch| {
             if (asciiLower(ch.cp) != letter) break;
         } else {
-            i += label.len;
+            var i = label.len;
             while (i < chars.len and isSpace(chars[i].cp)) i += 1;
             return i < chars.len and chars[i].cp >= '0' and chars[i].cp <= '9';
         }
@@ -99,8 +97,15 @@ pub const PageText = struct {
     pub fn figureCaptionBottom(self: PageText, top: f64) ?f64 {
         for (self.lines, 0..) |line, i| {
             const r = line.rect;
-            if (r.y + r.h <= top or r.y > top + 16) continue;
-            if (!figureLabel(self.chars[line.start..line.end])) return null;
+            // Check both columns, but don't reach past the next line.
+            if (r.y + r.h <= top or r.y > top + @min(r.h, 16)) continue;
+            // Poppler can merge two columns into one line of text.
+            var prev_end: ?f64 = null;
+            for (self.chars[line.start..line.end], line.start..) |ch, j| {
+                if (isSpace(ch.cp)) continue;
+                if ((prev_end == null or ch.rect.x - prev_end.? >= r.h) and figureLabel(self.chars[j..line.end])) break;
+                prev_end = ch.rect.x + ch.rect.w;
+            } else continue;
 
             // Include up to three continuation lines, stopping at a gap or column change.
             var bottom = r.y + r.h;
@@ -359,6 +364,22 @@ test "figure captions match a numbered label near the link destination" {
     try t.expectEqual(null, other.figureCaptionBottom(0));
     try t.expectEqual(null, other.figureCaptionBottom(20));
     try t.expectEqual(null, other.figureCaptionBottom(33));
+}
+
+test "figure caption can follow body text at the same height in another column" {
+    var p = try grid("Body text\nFigure 3: right column");
+    defer p.deinit(t.allocator);
+    p.lines[1].rect.x = 240;
+    p.lines[1].rect.y = 0;
+    try t.expectEqual(@as(?f64, 12), p.figureCaptionBottom(0));
+}
+
+test "a wide column gap can precede a caption on a merged line" {
+    var p = try grid("Body Figure 3: caption");
+    defer p.deinit(t.allocator);
+    try t.expectEqual(null, p.figureCaptionBottom(0));
+    for (p.chars[5..]) |*ch| ch.rect.x += 30;
+    try t.expectEqual(@as(?f64, 12), p.figureCaptionBottom(0));
 }
 
 test "lines split at newlines" {
