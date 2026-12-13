@@ -103,15 +103,18 @@ pub fn fitPage(size: Size, viewport_w: f64, viewport_h: f64) f64 {
     return @max(0.05, @min(fitWidth(size.w, viewport_w), (viewport_h - 2 * pad) / size.h));
 }
 
-/// Full-width destination excerpt in pixels. Leave a little context above
-/// the target and bound the full page raster even for unusually tall pages.
-pub fn previewCrop(page: Size, top: ?f64, max_w: f64, max_h: f64) struct { scale: f64, y: f64, max_y: f64, w: f64, h: f64 } {
+/// Full-width destination excerpt in pixels. A figure caption belongs near the
+/// bottom, but its start should still be visible even in a short pane.
+pub fn previewCrop(page: Size, top: ?f64, caption_bottom: ?f64, max_w: f64, max_h: f64) struct { scale: f64, y: f64, max_y: f64, w: f64, h: f64 } {
     const scale = @min(ppu_100, max_w / page.w, 4096 / page.h);
-    const h = @min(max_h, page.h * scale);
+    const limit: f64 = if (caption_bottom != null) 480 else 320;
+    const h = @min(limit, max_h, page.h * scale);
+    var y = (top orelse 0) * scale - 24;
+    if (caption_bottom) |bottom| y = @min(y, bottom * scale + 12 - h);
     const max_y = page.h * scale - h;
     return .{
         .scale = scale,
-        .y = std.math.clamp((top orelse 0) * scale - 24, 0, max_y),
+        .y = std.math.clamp(y, 0, max_y),
         .max_y = max_y,
         .w = page.w * scale,
         .h = h,
@@ -142,16 +145,27 @@ const t = std.testing;
 
 test "link preview fits the page width and clamps the excerpt to the destination page" {
     const size: Size = .{ .w = 600, .h = 800 };
-    const first = previewCrop(size, null, 300, 200);
+    const first = previewCrop(size, null, null, 300, 200);
     try std.testing.expectEqual(0.5, first.scale);
     try std.testing.expectEqual(0, first.y);
     try std.testing.expectEqual(200, first.h);
-    const middle = previewCrop(size, 400, 300, 200);
+    const middle = previewCrop(size, 400, null, 300, 200);
     try std.testing.expect(middle.y < 200 and middle.y + middle.h > 200);
-    try std.testing.expectEqual(200, previewCrop(size, 825, 300, 200).y);
-    try std.testing.expectEqual(400, previewCrop(size, null, 300, 500).h);
+    try std.testing.expectEqual(200, previewCrop(size, 825, null, 300, 200).y);
+    try std.testing.expectEqual(200, previewCrop(size, null, null, 150, 500).h);
     try t.expectEqual(200, middle.max_y);
-    try t.expectEqual(0, previewCrop(size, null, 300, 500).max_y);
+    try t.expectEqual(0, previewCrop(size, null, null, 150, 500).max_y);
+}
+
+test "figure preview leaves room above the caption without losing its start" {
+    const page: Size = .{ .w = 600, .h = 1000 };
+    const figure = previewCrop(page, 600, 630, 600, 700);
+    try t.expectEqual(480, figure.h);
+    try t.expectEqual(630 + 12, figure.y + figure.h);
+    try t.expectEqual(0, previewCrop(page, 50, 70, 600, 700).y);
+    try t.expectEqual(320, previewCrop(page, 600, null, 600, 700).h);
+    const small = previewCrop(page, 600, 680, 300, 36);
+    try t.expect(small.y <= 300 and small.y + small.h >= 300);
 }
 
 test "link preview opens below the link or flips above and stays in the pane" {

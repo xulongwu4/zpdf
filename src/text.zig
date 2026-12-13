@@ -39,6 +39,22 @@ fn unite(a: ?Rect, b: Rect) Rect {
     return .{ .x = x, .y = y, .w = @max(r.x + r.w, b.x + b.w) - x, .h = @max(r.y + r.h, b.y + b.h) - y };
 }
 
+fn figureLabel(chars: []const Char) bool {
+    var i: usize = 0;
+    while (i < chars.len and isSpace(chars[i].cp)) i += 1;
+    for ([_][]const u8{ "figure", "fig.", "fig" }) |label| {
+        if (chars.len - i <= label.len) continue;
+        for (label, chars[i..][0..label.len]) |letter, ch| {
+            if (asciiLower(ch.cp) != letter) break;
+        } else {
+            i += label.len;
+            while (i < chars.len and isSpace(chars[i].cp)) i += 1;
+            return i < chars.len and chars[i].cp >= '0' and chars[i].cp <= '9';
+        }
+    }
+    return false;
+}
+
 pub const PageText = struct {
     chars: []Char,
     lines: []Line,
@@ -77,6 +93,26 @@ pub const PageText = struct {
         gpa.free(self.chars);
         gpa.free(self.lines);
         gpa.free(self.line_of);
+    }
+
+    /// A link can land just above a caption rather than on the figure itself.
+    pub fn figureCaptionBottom(self: PageText, top: f64) ?f64 {
+        for (self.lines, 0..) |line, i| {
+            const r = line.rect;
+            if (r.y + r.h <= top or r.y > top + 16) continue;
+            if (!figureLabel(self.chars[line.start..line.end])) return null;
+
+            // Include up to three continuation lines, stopping at a gap or column change.
+            var bottom = r.y + r.h;
+            for (self.lines[i + 1 .. @min(i + 4, self.lines.len)]) |next| {
+                const b = next.rect;
+                if (b.y + b.h <= bottom or b.y - bottom > 0.75 * r.h) break;
+                if (b.x >= r.x + r.w or b.x + b.w <= r.x) break;
+                bottom = b.y + b.h;
+            }
+            return bottom;
+        }
+        return null;
     }
 
     fn word(self: PageText, i: usize) bool {
@@ -304,6 +340,25 @@ fn grid(s: []const u8) !PageText {
         }
     }
     return PageText.init(t.allocator, chars);
+}
+
+test "figure captions match a numbered label near the link destination" {
+    var p = try grid("Heading\n Figure 12: plot\ncontinued\n\nBody");
+    defer p.deinit(t.allocator);
+    try t.expectEqual(null, p.figureCaptionBottom(0));
+    try t.expectEqual(null, p.figureCaptionBottom(6)); // Inside the heading, not the next line.
+    try t.expectEqual(52, p.figureCaptionBottom(15).?);
+    try t.expectEqual(52, p.figureCaptionBottom(22).?);
+    try t.expectEqual(null, p.figureCaptionBottom(75));
+
+    var short = try grid("  FIG. 2. Result");
+    defer short.deinit(t.allocator);
+    try t.expectEqual(12, short.figureCaptionBottom(0).?);
+    var other = try grid("Figurative language\nTable 1\n\nFigure 4: far below");
+    defer other.deinit(t.allocator);
+    try t.expectEqual(null, other.figureCaptionBottom(0));
+    try t.expectEqual(null, other.figureCaptionBottom(20));
+    try t.expectEqual(null, other.figureCaptionBottom(33));
 }
 
 test "lines split at newlines" {

@@ -3048,7 +3048,11 @@ pub const Viewer = struct {
         if (link.target == .page and v.p.vw > 40 and space > 68) {
             const dest = link.target.page;
             const size = l.lay.sizes[dest.index];
-            const crop = L.previewCrop(size, dest.top, @min(720, v.p.vw - 40), @min(320, space - 68));
+            var caption_bottom: ?f64 = null;
+            if (dest.top) |top| {
+                if (v.pageText(l, dest.index)) |pt| caption_bottom = pt.figureCaptionBottom(top);
+            }
+            const crop = L.previewCrop(size, dest.top, caption_bottom, @min(720, v.p.vw - 40), space - 68);
             const density = @min(v.device_scale, 4096 / (@max(size.w, size.h) * crop.scale));
             // Keep the page so scrolling only changes which pixels we paint.
             if (l.buf.doc.render(dest.index, crop.scale * density, false)) |sf| {
