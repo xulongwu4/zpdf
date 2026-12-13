@@ -118,8 +118,8 @@ pub const PreviewCrop = struct {
 };
 
 /// Use the source pane's scale even when only a slice of the page fits.
-pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption_bottom: ?f64, space: Size) PreviewCrop {
-    const limit: f64 = if (caption_bottom != null) 480 else 320;
+pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption: ?Rect, space: Size) PreviewCrop {
+    const limit: f64 = if (caption != null) 480 else 320;
     const w = @min(space.w, page.w * scale);
     const h = @min(space.h, page.h * scale, limit * @max(1, scale / ppu_100));
     var crop: PreviewCrop = .{
@@ -130,8 +130,13 @@ pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption_bottom
     };
     // Keep the caption near the bottom unless its start would be clipped.
     var y = (top orelse 0) * scale - 24;
-    if (caption_bottom) |bottom| y = @min(y, bottom * scale + 12 - h);
-    crop.scrollBy((left orelse 0) * scale - 12, y);
+    var x = (left orelse 0) * scale - 12;
+    if (caption) |c| {
+        // A PDF anchor may follow the label. Center the caption if it fits.
+        x = c.x * scale - @max(12, (w - c.w * scale) / 2);
+        y = @min(y, (c.y + c.h) * scale + 12 - h);
+    }
+    crop.scrollBy(x, y);
     return crop;
 }
 
@@ -188,16 +193,19 @@ test "link preview inherits pane zoom and clamps both axes" {
 test "figure preview leaves room above the caption without losing its start" {
     const page: Size = .{ .w = 600, .h = 1000 };
     const space: Size = .{ .w = 600, .h = 700 };
-    const figure = previewCrop(page, 1, null, 600, 630, space);
+    const caption: Rect = .{ .x = 300, .y = 600, .w = 150, .h = 30 };
+    const figure = previewCrop(page, 1, null, 600, caption, space);
     try t.expectEqual(480, figure.h);
     try t.expectEqual(630 + 12, figure.y + figure.h);
-    try t.expectEqual(0, previewCrop(page, 1, null, 50, 70, space).y);
+    try t.expectEqual(0, previewCrop(page, 1, null, 50, .{ .x = 0, .y = 50, .w = 200, .h = 20 }, space).y);
     try t.expectEqual(320, previewCrop(page, 1, null, 600, null, space).h);
-    const small = previewCrop(page, 0.5, null, 600, 680, .{ .w = 300, .h = 36 });
+    const small = previewCrop(page, 0.5, null, 600, caption, .{ .w = 300, .h = 36 });
     try t.expect(small.y <= 300 and small.y + small.h >= 300);
-    const enlarged = previewCrop(page, 2, 350, 600, 630, space);
+    const enlarged = previewCrop(page, 2, 350, 600, caption, space);
     try t.expectEqual(700, enlarged.h);
-    try t.expectEqual(600, enlarged.x);
+    try t.expectEqual(450, enlarged.x); // Center on the caption, not the link's left coordinate.
+    const narrow = previewCrop(page, 2, 350, 600, caption, .{ .w = 200, .h = 700 });
+    try t.expectEqual(588, narrow.x); // Keep the label visible when the caption is wider.
     try t.expectEqual(1272, enlarged.y + enlarged.h);
 }
 

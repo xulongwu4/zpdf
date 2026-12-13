@@ -3051,16 +3051,16 @@ pub const Viewer = struct {
         if (link.target == .page and v.p.vw > 40 and space > 68) {
             const dest = link.target.page;
             const size = l.lay.sizes[dest.index];
-            var caption_bottom: ?f64 = null;
+            var caption: ?L.Rect = null;
             if (dest.top) |top| {
-                if (v.pageText(l, dest.index)) |pt| caption_bottom = pt.figureCaptionBottom(top);
+                if (v.pageText(l, dest.index)) |pt| caption = pt.figureCaption(top);
             }
             const scale = l.lay.ppu;
-            const crop = L.previewCrop(size, scale, dest.left, dest.top, caption_bottom, .{ .w = v.p.vw - 40, .h = space - 68 });
-            // Bound the raster, not the displayed zoom.
-            const density = @min(v.device_scale, 4096 / (@max(size.w, size.h) * scale));
+            const crop = L.previewCrop(size, scale, dest.left, dest.top, caption, .{ .w = v.p.vw - 40, .h = space - 68 });
+            const render_scale = v.renderScale(l, dest.index);
+            const density = render_scale / scale;
             // Keep the page so scrolling only changes which pixels we paint.
-            if (l.buf.doc.render(dest.index, scale * density, false)) |sf| {
+            if (l.buf.doc.render(dest.index, render_scale, false)) |sf| {
                 v.recolorOverlay(sf);
                 c.cairo_surface_set_device_scale(sf, density, density);
                 v.preview.?.surface = sf;

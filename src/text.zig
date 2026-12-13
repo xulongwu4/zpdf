@@ -94,18 +94,23 @@ pub const PageText = struct {
     }
 
     /// A link can land just above a caption rather than on the figure itself.
-    pub fn figureCaptionBottom(self: PageText, top: f64) ?f64 {
+    pub fn figureCaption(self: PageText, top: f64) ?Rect {
         for (self.lines, 0..) |line, i| {
             const r = line.rect;
             // Check both columns, but don't reach past the next line.
             if (r.y + r.h <= top or r.y > top + @min(r.h, 16)) continue;
             // Poppler can merge two columns into one line of text.
-            var prev_end: ?f64 = null;
+            var start: ?f64 = null;
+            var end: f64 = -std.math.inf(f64);
             for (self.chars[line.start..line.end], line.start..) |ch, j| {
                 if (isSpace(ch.cp)) continue;
-                if ((prev_end == null or ch.rect.x - prev_end.? >= r.h) and figureLabel(self.chars[j..line.end])) break;
-                prev_end = ch.rect.x + ch.rect.w;
-            } else continue;
+                if (ch.rect.x - end >= r.h) {
+                    if (start != null) break;
+                    if (figureLabel(self.chars[j..line.end])) start = ch.rect.x;
+                }
+                end = ch.rect.x + ch.rect.w;
+            }
+            const x = start orelse continue;
 
             // Include up to three continuation lines, stopping at a gap or column change.
             var bottom = r.y + r.h;
@@ -115,7 +120,7 @@ pub const PageText = struct {
                 if (b.x >= r.x + r.w or b.x + b.w <= r.x) break;
                 bottom = b.y + b.h;
             }
-            return bottom;
+            return .{ .x = x, .y = r.y, .w = end - x, .h = bottom - r.y };
         }
         return null;
     }
@@ -350,20 +355,20 @@ fn grid(s: []const u8) !PageText {
 test "figure captions match a numbered label near the link destination" {
     var p = try grid("Heading\n Figure 12: plot\ncontinued\n\nBody");
     defer p.deinit(t.allocator);
-    try t.expectEqual(null, p.figureCaptionBottom(0));
-    try t.expectEqual(null, p.figureCaptionBottom(6)); // Inside the heading, not the next line.
-    try t.expectEqual(52, p.figureCaptionBottom(15).?);
-    try t.expectEqual(52, p.figureCaptionBottom(22).?);
-    try t.expectEqual(null, p.figureCaptionBottom(75));
+    try t.expectEqual(null, p.figureCaption(0));
+    try t.expectEqual(null, p.figureCaption(6)); // Inside the heading, not the next line.
+    try t.expectEqual(32, p.figureCaption(15).?.h);
+    try t.expectEqual(32, p.figureCaption(22).?.h);
+    try t.expectEqual(null, p.figureCaption(75));
 
     var short = try grid("  FIG. 2. Result");
     defer short.deinit(t.allocator);
-    try t.expectEqual(12, short.figureCaptionBottom(0).?);
+    try t.expectEqual(12, short.figureCaption(0).?.h);
     var other = try grid("Figurative language\nTable 1\n\nFigure 4: far below");
     defer other.deinit(t.allocator);
-    try t.expectEqual(null, other.figureCaptionBottom(0));
-    try t.expectEqual(null, other.figureCaptionBottom(20));
-    try t.expectEqual(null, other.figureCaptionBottom(33));
+    try t.expectEqual(null, other.figureCaption(0));
+    try t.expectEqual(null, other.figureCaption(20));
+    try t.expectEqual(null, other.figureCaption(33));
 }
 
 test "figure caption can follow body text at the same height in another column" {
@@ -371,15 +376,17 @@ test "figure caption can follow body text at the same height in another column" 
     defer p.deinit(t.allocator);
     p.lines[1].rect.x = 240;
     p.lines[1].rect.y = 0;
-    try t.expectEqual(@as(?f64, 12), p.figureCaptionBottom(0));
+    try t.expectEqual(12, p.figureCaption(0).?.h);
 }
 
 test "a wide column gap can precede a caption on a merged line" {
     var p = try grid("Body Figure 3: caption");
     defer p.deinit(t.allocator);
-    try t.expectEqual(null, p.figureCaptionBottom(0));
+    try t.expectEqual(null, p.figureCaption(0));
     for (p.chars[5..]) |*ch| ch.rect.x += 30;
-    try t.expectEqual(@as(?f64, 12), p.figureCaptionBottom(0));
+    const caption = p.figureCaption(0).?;
+    try t.expectEqual(80, caption.x);
+    try t.expectEqual(170, caption.w);
 }
 
 test "lines split at newlines" {
