@@ -3657,6 +3657,10 @@ pub const Viewer = struct {
         }, w, h);
         preview.card = card;
         cardBg(cr, card.x, card.y, card.w, card.h, 10);
+        roundRect(cr, card.x + 1, card.y + 1, card.w - 2, card.h - 2, 9);
+        setColor(cr, theme.accent, 1);
+        c.cairo_set_line_width(cr, 2);
+        c.cairo_stroke(cr);
         setColor(cr, theme.fg, 1);
         c.cairo_move_to(cr, card.x + 12, card.y + 10);
         c.pango_cairo_show_layout(cr, lay);
