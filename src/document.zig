@@ -598,19 +598,19 @@ pub const Document = struct {
         }
     }
 
-    /// Link target under point (x, y) in top-left page points.
-    pub fn linkAt(self: *Document, i: usize, x: f64, y: f64) ?Target {
-        var list: std.ArrayList(Link) = .empty;
-        defer list.deinit(self.gpa);
-        self.links(i, &list) catch return null;
-        var found: ?Target = null;
-        for (list.items) |l| {
-            const r = l.rect;
-            if (found == null and x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h) {
-                found = l.target;
-            } else l.target.deinit(self.gpa);
+    /// Resolve only the link under the pointer, in top-left page points.
+    pub fn linkAt(self: *Document, i: usize, x: f64, y: f64) ?Link {
+        const list = c.poppler_page_get_link_mapping(self.pages[i]);
+        defer c.poppler_page_free_link_mapping(list);
+        var it = list;
+        while (it != null) : (it = it.*.next) {
+            const m: *c.PopplerLinkMapping = @ptrCast(@alignCast(it.*.data));
+            const rect = self.flip(i, m.area);
+            if (!rect.contains(x, y)) continue;
+            const target = (self.resolve(m.action) catch return null) orelse continue;
+            return .{ .page = i, .rect = rect, .target = target };
         }
-        return found;
+        return null;
     }
 
     pub fn resolve(self: *Document, action: [*c]c.PopplerAction) !?Target {

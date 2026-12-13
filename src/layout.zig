@@ -3,7 +3,16 @@
 const std = @import("std");
 
 pub const Size = struct { w: f64, h: f64 };
-pub const Rect = struct { x: f64, y: f64, w: f64, h: f64 };
+pub const Rect = struct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+
+    pub fn contains(r: Rect, x: f64, y: f64) bool {
+        return x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h;
+    }
+};
 
 /// A position inside the document that survives zoom changes.
 pub const Anchor = struct { page: usize, offset_pt: f64 };
@@ -94,7 +103,52 @@ pub fn fitPage(size: Size, viewport_w: f64, viewport_h: f64) f64 {
     return @max(0.05, @min(fitWidth(size.w, viewport_w), (viewport_h - 2 * pad) / size.h));
 }
 
+/// Full-width destination excerpt in pixels. Leave a little context above
+/// the target and bound the full page raster even for unusually tall pages.
+pub fn previewCrop(page: Size, top: ?f64, max_w: f64, max_h: f64) struct { scale: f64, y: f64, w: f64, h: f64 } {
+    const scale = @min(ppu_100, max_w / page.w, 4096 / page.h);
+    const h = @min(max_h, page.h * scale);
+    return .{
+        .scale = scale,
+        .y = std.math.clamp((top orelse 0) * scale - 24, 0, page.h * scale - h),
+        .w = page.w * scale,
+        .h = h,
+    };
+}
+
+pub fn previewRect(link: Rect, card: Size, w: f64, h: f64) Rect {
+    const below = link.y + link.h + 8;
+    const y = if (below + card.h <= h - 8) below else link.y - card.h - 8;
+    return .{
+        .x = std.math.clamp(link.x, 8, @max(8, w - card.w - 8)),
+        .y = std.math.clamp(y, 8, @max(8, h - card.h - 8)),
+        .w = card.w,
+        .h = card.h,
+    };
+}
+
 const t = std.testing;
+
+test "link preview fits the page width and clamps the excerpt to the destination page" {
+    const size: Size = .{ .w = 600, .h = 800 };
+    const first = previewCrop(size, null, 300, 200);
+    try std.testing.expectEqual(0.5, first.scale);
+    try std.testing.expectEqual(0, first.y);
+    try std.testing.expectEqual(200, first.h);
+    const middle = previewCrop(size, 400, 300, 200);
+    try std.testing.expect(middle.y < 200 and middle.y + middle.h > 200);
+    try std.testing.expectEqual(200, previewCrop(size, 825, 300, 200).y);
+    try std.testing.expectEqual(400, previewCrop(size, null, 300, 500).h);
+}
+
+test "link preview opens below the link or flips above and stays in the pane" {
+    const link: Rect = .{ .x = 380, .y = 50, .w = 20, .h = 15 };
+    const card: Size = .{ .w = 250, .h = 100 };
+    const below = previewRect(link, card, 400, 300);
+    try std.testing.expect(below.y > 65 and below.x + below.w <= 400);
+    const above = previewRect(.{ .x = -5, .y = 280, .w = 20, .h = 12 }, card, 400, 300);
+    try std.testing.expect(above.y + above.h < 280 and above.x >= 0);
+}
 
 test "offsets stack pages with gap and padding" {
     const sizes = [_]Size{ .{ .w = 100, .h = 200 }, .{ .w = 50, .h = 100 } };

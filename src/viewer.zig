@@ -95,6 +95,14 @@ const Sel = struct { page: usize = 0, anchor: usize = 0, cursor: usize = 0 };
 /// The first character of a word, labeled by `;`.
 const WordHint = struct { page: usize, idx: usize };
 
+const LinkPreview = struct {
+    pane: *Pane,
+    anchor: L.Rect,
+    target: docmod.Target,
+    keyboard: bool,
+    surface: ?*c.cairo_surface_t = null,
+};
+
 const AnnotRef = struct { page: usize, idx: usize };
 const PagePoint = struct { page: usize, x: f64, y: f64 };
 
@@ -330,6 +338,9 @@ pub const Viewer = struct {
     thumb_want: [2]ThumbWant = .{ .{}, .{} },
 
     links: std.ArrayList(docmod.Link) = .empty,
+    hint_preview: bool = false,
+    preview_timer: c_uint = 0,
+    preview: ?LinkPreview = null,
     hint_len: usize = 1,
     hint_buf: [8]u8 = undefined,
     hint_typed: usize = 0,
@@ -593,6 +604,8 @@ pub const Viewer = struct {
 
     pub fn destroy(v: *Viewer) void {
         if (v.idle_id != 0) _ = c.g_source_remove(v.idle_id);
+        v.clearPreview();
+        v.clearLinks();
         for (v.tabs.items) |t| {
             v.freeTree(t.root, null);
             v.gpa.destroy(t);
@@ -770,6 +783,7 @@ pub const Viewer = struct {
 
     /// Back to normal mode, dropping mode state tied to the old pane or document.
     fn resetMode(v: *Viewer) void {
+        v.clearPreview();
         v.endMove(false);
         v.mode = .normal;
         v.clearLinks();
@@ -1226,6 +1240,7 @@ pub const Viewer = struct {
 
     /// Recomputes the layout while keeping the viewport center in place.
     fn relayout(v: *Viewer) void {
+        v.clearPreview();
         const l = v.doc() orelse return;
         if (v.p.vw <= 0 or v.p.vh <= 0) return;
         const had = l.lay.total_h > 0;
@@ -1259,6 +1274,7 @@ pub const Viewer = struct {
     }
 
     fn scrollTo(v: *Viewer, x: f64, y: f64, animate: bool) void {
+        v.clearPreview();
         const m = v.maxScroll();
         v.p.tx = std.math.clamp(x, 0, m[0]);
         v.p.ty = std.math.clamp(y, 0, m[1]);
@@ -1548,6 +1564,14 @@ pub const Viewer = struct {
         const ch: u21 = if (special == null) std.math.cast(u21, c.gdk_keyval_to_unicode(keyval)) orelse 0 else 0;
         if (special == null and ch == 0) return false;
         const key: input.Key = .{ .char = ch, .special = special, .ctrl = (state & c.GDK_CONTROL_MASK) != 0 };
+        const follow_link = v.preview != null and v.preview.?.keyboard and special == .enter;
+        const dismiss = v.preview != null and special == .escape;
+        if (follow_link) v.follow(v.preview.?.target);
+        v.clearPreview();
+        if (follow_link or dismiss) {
+            v.queueDraw();
+            return true;
+        }
         switch (v.mode) {
             .normal => v.normalKey(key),
             .command, .search, .note => v.lineKey(key),
@@ -1615,7 +1639,7 @@ pub const Viewer = struct {
             .fullscreen => v.toggleFullscreen(),
             .outline => v.openOutline(),
             .help => v.mode = .help,
-            .hints => v.startHints(),
+            .hints, .preview_hints => v.startHints(r.action == .preview_hints),
             .word_hints => v.startWordHints(false),
             .visual => v.startVisual(),
             .annots => v.openAnnots(),
@@ -1656,6 +1680,7 @@ pub const Viewer = struct {
     }
 
     fn beginLine(v: *Viewer, m: Mode) void {
+        v.clearPreview();
         v.endCompletion();
         v.mode = m;
         v.line_len = 0;
@@ -1977,6 +2002,7 @@ pub const Viewer = struct {
         for (v.links.items) |lk| lk.target.deinit(v.gpa);
         v.links.clearRetainingCapacity();
         v.word_hints.clearRetainingCapacity();
+        v.hint_preview = false;
     }
 
     /// Labels every visible word. From normal mode a label starts visual mode
@@ -2031,19 +2057,29 @@ pub const Viewer = struct {
         v.revealCursor();
     }
 
-    fn startHints(v: *Viewer) void {
+    fn linkRect(v: *Viewer, l: *Loaded, link: docmod.Link) L.Rect {
+        const page = l.lay.pageRect(link.page);
+        const s = l.lay.ppu;
+        return .{
+            .x = page.x + link.rect.x * s - v.p.sx,
+            .y = page.y + link.rect.y * s - v.p.sy,
+            .w = link.rect.w * s,
+            .h = link.rect.h * s,
+        };
+    }
+
+    fn startHints(v: *Viewer, preview: bool) void {
         const l = v.doc() orelse return;
         v.clearLinks();
+        v.hint_preview = preview;
         const first = l.lay.pageAt(v.p.sy);
         const last = l.lay.pageAt(v.p.sy + v.p.vh);
         for (first..last + 1) |i| l.buf.doc.links(i, &v.links) catch {};
         // Keep only links that are on screen.
         var keep: usize = 0;
         for (v.links.items) |lk| {
-            const r = l.lay.pageRect(lk.page);
-            const x = r.x + lk.rect.x * l.lay.ppu - v.p.sx;
-            const y = r.y + lk.rect.y * l.lay.ppu - v.p.sy;
-            if (y + lk.rect.h * l.lay.ppu < 0 or y > v.p.vh or x + lk.rect.w * l.lay.ppu < 0 or x > v.p.vw) {
+            const r = v.linkRect(l, lk);
+            if (r.y + r.h < 0 or r.y > v.p.vh or r.x + r.w < 0 or r.x > v.p.vw) {
                 lk.target.deinit(v.gpa);
             } else {
                 v.links.items[keep] = lk;
@@ -2079,7 +2115,10 @@ pub const Viewer = struct {
             if (lab.len != typed.len) continue;
             if (v.word_hints.items.len > 0) return v.pickWord(v.word_hints.items[i]);
             v.mode = .normal;
-            v.follow(v.links.items[i].target);
+            if (v.hint_preview) {
+                // Transfer ownership of the chosen target before clearing the other hints.
+                v.showPreview(v.links.swapRemove(i), true);
+            } else v.follow(v.links.items[i].target);
             v.clearLinks();
             return;
         }
@@ -2764,7 +2803,7 @@ pub const Viewer = struct {
         const dy = y + v.p.sy;
         const i = l.lay.pageAt(dy);
         const r = l.lay.pageRect(i);
-        if (dx < r.x or dx > r.x + r.w or dy < r.y or dy > r.y + r.h) return null;
+        if (!r.contains(dx, dy)) return null;
         return .{ .page = i, .x = (dx - r.x) / l.lay.ppu, .y = (dy - r.y) / l.lay.ppu };
     }
 
@@ -2968,6 +3007,49 @@ pub const Viewer = struct {
         });
     }
 
+    fn clearPreview(v: *Viewer) void {
+        if (v.preview_timer != 0) {
+            _ = c.g_source_remove(v.preview_timer);
+            v.preview_timer = 0;
+        }
+        if (v.preview) |preview| {
+            preview.target.deinit(v.gpa);
+            if (preview.surface) |sf| c.cairo_surface_destroy(sf);
+            v.preview = null;
+        }
+    }
+
+    /// Takes ownership of the target. Only following a link changes jump history.
+    fn showPreview(v: *Viewer, link: docmod.Link, keyboard: bool) void {
+        const l = v.doc() orelse return link.target.deinit(v.gpa);
+        v.preview = .{
+            .pane = v.p,
+            .anchor = v.linkRect(l, link),
+            .target = link.target,
+            .keyboard = keyboard,
+        };
+        const anchor = v.preview.?.anchor;
+        const space = @max(anchor.y, v.p.vh - anchor.y - anchor.h);
+        if (link.target == .page and v.p.vw > 40 and space > 68) {
+            const dest = link.target.page;
+            const crop = L.previewCrop(l.lay.sizes[dest.index], dest.top, @min(720, v.p.vw - 40), @min(320, space - 68));
+            v.preview.?.surface = v.renderCrop(l, dest.index, crop.scale, 0, crop.y, @intFromFloat(@ceil(crop.w)), @intFromFloat(@ceil(crop.h)));
+        }
+        v.queueDraw();
+    }
+
+    fn hoverPreview(v: *Viewer, pane: ?*Pane) void {
+        if (v.preview) |preview| {
+            if (preview.keyboard) return;
+            if (pane == preview.pane and preview.anchor.contains(v.ptr_x - preview.pane.x, v.ptr_y - preview.pane.y)) return;
+            v.queueDraw();
+        }
+        v.clearPreview();
+        const p = pane orelse return;
+        if (v.mode == .normal and v.drag_pane == null and p.hover == null and p.loaded != null)
+            v.preview_timer = c.g_timeout_add(350, &onPreview, v);
+    }
+
     fn updateHover(v: *Viewer, x: f64, y: f64) void {
         var found: ?AnnotRef = null;
         const pp = v.pagePoint(x, y);
@@ -3090,7 +3172,11 @@ pub const Viewer = struct {
                 defer c.cairo_destroy(cr);
                 v.drawScrollbar(cr, l, p.w, p.h);
             }
-            if (p.hover != null and (v.mode == .normal or v.mode == .visual)) {
+            if (v.preview != null and v.preview.?.pane == p) {
+                const cr = cairoNode(s, 0, 0, p.w, p.h);
+                defer c.cairo_destroy(cr);
+                v.drawLinkPreview(cr, v.preview.?);
+            } else if (p.hover != null and (v.mode == .normal or v.mode == .visual)) {
                 const cr = cairoNode(s, 0, 0, p.w, p.h);
                 defer c.cairo_destroy(cr);
                 v.drawHover(cr, l, p.w);
@@ -3507,6 +3593,36 @@ pub const Viewer = struct {
         dashed(cr, bx - 3, by - 3, box.w * ppu + 6, box.h * ppu + 6, theme.accent);
     }
 
+    fn drawLinkPreview(v: *Viewer, cr: *c.cairo_t, preview: LinkPreview) void {
+        const w = v.p.vw;
+        const h = v.p.vh;
+        var buf: [48]u8 = undefined;
+        const title = switch (preview.target) {
+            .page => |p| std.fmt.bufPrint(&buf, "Page {d}", .{p.index + 1}) catch return,
+            .uri => |u| u,
+        };
+        const img_w: f64 = if (preview.surface) |sf| @floatFromInt(c.cairo_image_surface_get_width(sf)) else 0;
+        const img_h: f64 = if (preview.surface) |sf| @floatFromInt(c.cairo_image_surface_get_height(sf)) else 0;
+        const lay = wrapLayout(cr, title, v.f_ui, @min(456, w - 40), 3) orelse return;
+        defer c.g_object_unref(lay);
+        var tw: c_int = 0;
+        var th: c_int = 0;
+        c.pango_layout_get_pixel_size(lay, &tw, &th);
+        const header = @as(f64, @floatFromInt(th)) + 20;
+        const card = L.previewRect(preview.anchor, .{
+            .w = @max(img_w, @as(f64, @floatFromInt(tw))) + 24,
+            .h = if (preview.surface != null) header + img_h + 8 else header,
+        }, w, h);
+        cardBg(cr, card.x, card.y, card.w, card.h, 10);
+        setColor(cr, theme.fg, 1);
+        c.cairo_move_to(cr, card.x + 12, card.y + 10);
+        c.pango_cairo_show_layout(cr, lay);
+        if (preview.surface) |sf| {
+            c.cairo_set_source_surface(cr, sf, card.x + 12, card.y + header - 4);
+            c.cairo_paint(cr);
+        }
+    }
+
     /// Popup with the comment of the annotation under the pointer.
     fn drawHover(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64) void {
         const ref = v.p.hover orelse return;
@@ -3921,7 +4037,7 @@ pub const Viewer = struct {
         .{ "^o  \u{232b}", "jump back" },
         .{ "Tab", "table of contents" },
         .{ "t  T", "page grid / thumbnail strip" },
-        .{ "f", "follow a link by hint" },
+        .{ "f  p", "follow / preview a link by hint" },
         .{ "v", "select text (or drag)" },
         .{ ";", "select from a word by hint" },
         .{ "m  u  s", "highlight / underline / strike" },
@@ -4104,6 +4220,8 @@ pub const Viewer = struct {
                 else => "type a label   esc cancel",
             };
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
+        } else if (v.preview != null and v.preview.?.keyboard) {
+            rx -= drawRight(cr, "\u{21b5} follow   esc close", v.f_ui, rx, mid, theme.muted) + 18;
         } else if (l) |ld| {
             const zoom_word: []const u8 = switch (v.p.zoom_mode) {
                 .fit_width => "  fit width",
@@ -4138,7 +4256,9 @@ pub const Viewer = struct {
 
         // Left side: file name, or hint progress.
         if (v.mode == .hints) {
-            const verb: []const u8 = if (v.word_hints.items.len == 0) "follow " else if (v.hint_visual) "extend to " else "select from ";
+            const verb: []const u8 = if (v.word_hints.items.len > 0)
+                (if (v.hint_visual) "extend to " else "select from ")
+            else if (v.hint_preview) "preview " else "follow ";
             const lx = pad + drawText(cr, verb, v.f_ui, pad, mid, theme.muted, 1, null);
             _ = drawText(cr, v.hint_buf[0..v.hint_typed], v.f_mono, lx, mid, theme.hint, 1, null);
         } else if (v.mode == .move) {
@@ -4682,6 +4802,7 @@ fn onKey(_: ?*anyopaque, keyval: c.guint, _: c.guint, state: c.GdkModifierType, 
 
 fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
+    v.clearPreview();
     // The pane under the pointer scrolls, focused or not.
     const saved = v.p;
     v.p = v.paneAt(v.ptr_x, v.ptr_y) orelse v.p;
@@ -4712,6 +4833,8 @@ fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) 
 
 fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
+    if (v.preview != null) v.queueDraw();
+    v.clearPreview();
     v.sel_drag = false;
     v.drag_select = false;
     v.drag_grab = null;
@@ -4786,6 +4909,7 @@ fn onDragUpdate(gesture: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callco
 
 fn onDragEnd(_: ?*anyopaque, _: f64, _: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
+    v.drag_pane = null;
     v.drag_grab = null;
     if (v.drawing) v.finishStroke();
     if (v.mode == .move) if (v.moving) |m| if (!m.panel) v.endMove(true);
@@ -4805,6 +4929,21 @@ fn onRightClick(gesture: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer
     v.queueDraw();
 }
 
+fn onPreview(data: c.gpointer) callconv(.c) c.gboolean {
+    const v = from(data);
+    v.preview_timer = 0;
+    if (v.mode != .normal or v.drag_pane != null) return 0;
+    const saved = v.p;
+    v.p = v.paneAt(v.ptr_x, v.ptr_y) orelse return 0;
+    defer v.p = saved;
+    const p = v.p;
+    if (p.hover != null or p.sx != p.tx or p.sy != p.ty) return 0;
+    const pt = v.pagePoint(v.ptr_x - p.x, v.ptr_y - p.y) orelse return 0;
+    const l = v.doc() orelse return 0;
+    if (l.buf.doc.linkAt(pt.page, pt.x, pt.y)) |link| v.showPreview(link, false);
+    return 0;
+}
+
 fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     v.ptr_x = x;
@@ -4815,6 +4954,7 @@ fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void 
         v.queueDraw();
     };
     const target = p orelse {
+        v.hoverPreview(null);
         v.setCursor(.default);
         return;
     };
@@ -4822,12 +4962,14 @@ fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void 
     v.p = target;
     defer v.p = saved;
     v.updateHover(x - target.x, y - target.y);
+    v.hoverPreview(target);
 }
 
 fn onLeave(_: ?*anyopaque, data: c.gpointer) callconv(.c) void {
     const v = from(data);
     v.ptr_x = -1;
     v.ptr_y = -1;
+    v.hoverPreview(null);
     for (v.panes.items) |q| if (q.hover != null) {
         q.hover = null;
         v.queueDraw();
@@ -4869,14 +5011,10 @@ fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) cal
     if (v.mode != .normal or p != v.p) return;
     const l = v.doc() orelse return;
     if (n_press == 2) if (v.movableAt(x - p.x, y - p.y)) |ref| return v.editAnnot(l, ref, false);
-    const dx = x - p.x + p.sx;
-    const dy = y - p.y + p.sy;
-    const i = l.lay.pageAt(dy);
-    const r = l.lay.pageRect(i);
-    if (dx < r.x or dx > r.x + r.w or dy < r.y or dy > r.y + r.h) return;
-    if (l.buf.doc.linkAt(i, (dx - r.x) / l.lay.ppu, (dy - r.y) / l.lay.ppu)) |t| {
-        defer t.deinit(v.gpa);
-        v.follow(t);
+    const pt = v.pagePoint(x - p.x, y - p.y) orelse return;
+    if (l.buf.doc.linkAt(pt.page, pt.x, pt.y)) |link| {
+        defer link.target.deinit(v.gpa);
+        v.follow(link.target);
     }
 }
 

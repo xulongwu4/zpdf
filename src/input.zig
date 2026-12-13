@@ -51,6 +51,7 @@ pub const Action = enum {
     outline,
     help,
     hints,
+    preview_hints,
     word_hints,
     visual,
     annots,
@@ -196,6 +197,7 @@ pub const Parser = struct {
             'F' => .fullscreen,
             '?' => .help,
             'f' => .hints,
+            'p' => .preview_hints,
             ';' => .word_hints,
             'v' => .visual,
             'A' => .annots,
@@ -363,6 +365,8 @@ test "simple keys" {
     try t.expectEqual(Action.half_down, p.feed(.ctl('d')).action);
     try t.expectEqual(Action.cancel, p.feed(.sp(.escape)).action);
     try t.expectEqual(Action.none, p.feed(.ch('0')).action);
+    try t.expectEqual(Action.hints, p.feed(.ch('f')).action);
+    try t.expectEqual(Action.preview_hints, p.feed(.ch('p')).action);
     try t.expectEqual(Action.word_hints, p.feed(.ch(';')).action);
     try t.expectEqual(Action.thumbnails, p.feed(.ch('t')).action);
     try t.expectEqual(Action.thumb_strip, p.feed(.ch('T')).action);

@@ -30,6 +30,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `t` | page grid: thumbnails of all pages |
 | `T` | thumbnail strip on the left side |
 | `f` | follow a link by its hint label |
+| `p` | preview a link by its hint label; Enter follows it, Esc dismisses it |
 | `+` `-` `z` | zoom in / out / 100% |
 | `s` `a` | fit width / fit page |
 | `/`, `n` `N` | search (smart case), next / previous match |
@@ -45,6 +46,10 @@ zig build test                    # unit tests (these do not need GTK)
 | double click | edit a text box or note |
 | `?` | help card |
 | `q` | close the pane; quits after the last one |
+
+Pause the pointer over a link to preview it, or press `p` and type its label.
+Internal links show an excerpt at the destination. External links show the URL
+without opening it. Move off the link to dismiss a hover preview.
 
 ## Thumbnails
 
@@ -266,7 +271,7 @@ to documents opened afterwards.
 Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-down`, `half-up`,
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
 `zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
-`command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `word-hints`, `visual`, `annots`,
+`command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
 `thumbnails`, `thumb-strip`, `draw`,
 `jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
