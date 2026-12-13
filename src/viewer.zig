@@ -102,6 +102,9 @@ const LinkPreview = struct {
     keyboard: bool,
     surface: ?*c.cairo_surface_t = null,
     image_size: L.Size = .{ .w = 0, .h = 0 },
+    card: ?L.Rect = null,
+    scroll: f64 = 0,
+    max_scroll: f64 = 0,
 };
 
 const AnnotRef = struct { page: usize, idx: usize };
@@ -1565,6 +1568,13 @@ pub const Viewer = struct {
         const ch: u21 = if (special == null) std.math.cast(u21, c.gdk_keyval_to_unicode(keyval)) orelse 0 else 0;
         if (special == null and ch == 0) return false;
         const key: input.Key = .{ .char = ch, .special = special, .ctrl = (state & c.GDK_CONTROL_MASK) != 0 };
+        if (v.preview) |preview| {
+            if (preview.keyboard and preview.surface != null and !key.ctrl and (ch == 'j' or ch == 'k')) {
+                const step = v.cfg.settings.scroll_step;
+                v.scrollPreview(if (ch == 'j') step else -step);
+                return true;
+            }
+        }
         const follow_link = v.preview != null and v.preview.?.keyboard and special == .enter;
         const dismiss = v.preview != null and special == .escape;
         if (follow_link) v.follow(v.preview.?.target);
@@ -2880,15 +2890,19 @@ pub const Viewer = struct {
         c.cairo_paint(cr);
         c.cairo_destroy(cr);
         c.cairo_surface_flush(out);
-        // The sprite is drawn over the page outside the GPU recolor.
-        if (v.dark) {
-            const st = &v.cfg.settings;
-            const stride: usize = @intCast(c.cairo_image_surface_get_stride(out));
-            const uh: usize = @intCast(h);
-            recolor.apply(c.cairo_image_surface_get_data(out)[0 .. stride * uh], stride, @intCast(w), uh, st.recolor_lightcolor, st.recolor_darkcolor);
-            c.cairo_surface_mark_dirty(out);
-        }
+        v.recolorOverlay(out);
         return out;
+    }
+
+    // Sprites and link previews are drawn outside the GPU recolor.
+    fn recolorOverlay(v: *Viewer, out: *c.cairo_surface_t) void {
+        if (!v.dark) return;
+        const st = &v.cfg.settings;
+        const stride: usize = @intCast(c.cairo_image_surface_get_stride(out));
+        const w: usize = @intCast(c.cairo_image_surface_get_width(out));
+        const h: usize = @intCast(c.cairo_image_surface_get_height(out));
+        recolor.apply(c.cairo_image_surface_get_data(out)[0 .. stride * h], stride, w, h, st.recolor_lightcolor, st.recolor_darkcolor);
+        c.cairo_surface_mark_dirty(out);
     }
 
     /// Re-renders page `i` right away in every pane of `buf` that has it
@@ -3036,21 +3050,35 @@ pub const Viewer = struct {
             const size = l.lay.sizes[dest.index];
             const crop = L.previewCrop(size, dest.top, @min(720, v.p.vw - 40), @min(320, space - 68));
             const density = @min(v.device_scale, 4096 / (@max(size.w, size.h) * crop.scale));
-            const w: c_int = @intFromFloat(@ceil(crop.w * density));
-            const h: c_int = @intFromFloat(@ceil(crop.h * density));
-            if (v.renderCrop(l, dest.index, crop.scale * density, 0, crop.y * density, w, h)) |sf| {
+            // Keep the page so scrolling only changes which pixels we paint.
+            if (l.buf.doc.render(dest.index, crop.scale * density, false)) |sf| {
+                v.recolorOverlay(sf);
                 c.cairo_surface_set_device_scale(sf, density, density);
                 v.preview.?.surface = sf;
                 v.preview.?.image_size = .{ .w = crop.w, .h = crop.h };
+                v.preview.?.scroll = crop.y;
+                v.preview.?.max_scroll = crop.max_y;
             }
         }
+        v.queueDraw();
+    }
+
+    fn overPreview(v: *Viewer, x: f64, y: f64) bool {
+        const preview = v.preview orelse return false;
+        const card = preview.card orelse return false;
+        return card.contains(x - preview.pane.x, y - preview.pane.y);
+    }
+
+    fn scrollPreview(v: *Viewer, delta: f64) void {
+        const preview = &v.preview.?;
+        preview.scroll = std.math.clamp(preview.scroll + delta, 0, preview.max_scroll);
         v.queueDraw();
     }
 
     fn hoverPreview(v: *Viewer, pane: ?*Pane) void {
         if (v.preview) |preview| {
             if (preview.keyboard) return;
-            if (pane == preview.pane and preview.anchor.contains(v.ptr_x - preview.pane.x, v.ptr_y - preview.pane.y)) return;
+            if (pane == preview.pane and L.previewContains(preview.anchor, preview.card, v.ptr_x - preview.pane.x, v.ptr_y - preview.pane.y)) return;
             v.queueDraw();
         }
         v.clearPreview();
@@ -3184,7 +3212,7 @@ pub const Viewer = struct {
             if (v.preview != null and v.preview.?.pane == p) {
                 const cr = cairoNode(s, 0, 0, p.w, p.h);
                 defer c.cairo_destroy(cr);
-                v.drawLinkPreview(cr, v.preview.?);
+                v.drawLinkPreview(cr, &v.preview.?);
             } else if (p.hover != null and (v.mode == .normal or v.mode == .visual)) {
                 const cr = cairoNode(s, 0, 0, p.w, p.h);
                 defer c.cairo_destroy(cr);
@@ -3602,7 +3630,7 @@ pub const Viewer = struct {
         dashed(cr, bx - 3, by - 3, box.w * ppu + 6, box.h * ppu + 6, theme.accent);
     }
 
-    fn drawLinkPreview(v: *Viewer, cr: *c.cairo_t, preview: LinkPreview) void {
+    fn drawLinkPreview(v: *Viewer, cr: *c.cairo_t, preview: *LinkPreview) void {
         const w = v.p.vw;
         const h = v.p.vh;
         var buf: [48]u8 = undefined;
@@ -3620,13 +3648,17 @@ pub const Viewer = struct {
             .w = @max(preview.image_size.w, @as(f64, @floatFromInt(tw))) + 24,
             .h = if (preview.surface != null) header + preview.image_size.h + 8 else header,
         }, w, h);
+        preview.card = card;
         cardBg(cr, card.x, card.y, card.w, card.h, 10);
         setColor(cr, theme.fg, 1);
         c.cairo_move_to(cr, card.x + 12, card.y + 10);
         c.pango_cairo_show_layout(cr, lay);
         if (preview.surface) |sf| {
-            c.cairo_set_source_surface(cr, sf, card.x + 12, card.y + header - 4);
-            c.cairo_paint(cr);
+            const x = v.snap(card.x + 12);
+            const y = v.snap(card.y + header - 4);
+            c.cairo_set_source_surface(cr, sf, x, y - v.snap(preview.scroll));
+            c.cairo_rectangle(cr, x, y, preview.image_size.w, preview.image_size.h);
+            c.cairo_fill(cr);
         }
     }
 
@@ -4228,7 +4260,8 @@ pub const Viewer = struct {
             };
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
         } else if (v.preview != null and v.preview.?.keyboard) {
-            rx -= drawRight(cr, "\u{21b5} follow   esc close", v.f_ui, rx, mid, theme.muted) + 18;
+            const tip = if (v.preview.?.surface != null) "j k scroll   \u{21b5} follow   esc close" else "\u{21b5} follow   esc close";
+            rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
         } else if (l) |ld| {
             const zoom_word: []const u8 = switch (v.p.zoom_mode) {
                 .fit_width => "  fit width",
@@ -4809,14 +4842,18 @@ fn onKey(_: ?*anyopaque, keyval: c.guint, _: c.guint, state: c.GdkModifierType, 
 
 fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
+    const state = c.gtk_event_controller_get_current_event_state(@ptrCast(ctrl));
+    const wheel = c.gtk_event_controller_scroll_get_unit(@ptrCast(ctrl)) == c.GDK_SCROLL_UNIT_WHEEL;
+    const step_px = if (wheel) dy * v.cfg.settings.scroll_step * 1.25 else dy;
+    if (v.overPreview(v.ptr_x, v.ptr_y)) {
+        v.scrollPreview(step_px);
+        return 1;
+    }
     v.clearPreview();
     // The pane under the pointer scrolls, focused or not.
     const saved = v.p;
     v.p = v.paneAt(v.ptr_x, v.ptr_y) orelse v.p;
     defer v.p = saved;
-    const state = c.gtk_event_controller_get_current_event_state(@ptrCast(ctrl));
-    const wheel = c.gtk_event_controller_scroll_get_unit(@ptrCast(ctrl)) == c.GDK_SCROLL_UNIT_WHEEL;
-    const step_px = if (wheel) dy * v.cfg.settings.scroll_step * 1.25 else dy;
     if (v.strip and v.ptr_x >= 0 and v.ptr_x < thumbs.strip_w) {
         v.p = saved;
         v.strip_scroll += step_px;
@@ -4840,12 +4877,16 @@ fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) 
 
 fn onDragBegin(gesture: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
-    if (v.preview != null) v.queueDraw();
-    v.clearPreview();
     v.sel_drag = false;
     v.drag_select = false;
     v.drag_grab = null;
     v.focus_click = false;
+    if (v.overPreview(x, y)) {
+        v.sel_drag = true; // Suppress the matching click even if released outside.
+        return;
+    }
+    if (v.preview != null) v.queueDraw();
+    v.clearPreview();
     v.drag_pane = v.paneAt(x, y);
     const p = v.drag_pane orelse return;
     if (p != v.p) {
@@ -4924,6 +4965,7 @@ fn onDragEnd(_: ?*anyopaque, _: f64, _: f64, data: c.gpointer) callconv(.c) void
 
 fn onRightClick(gesture: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
+    if (v.overPreview(x, y)) return;
     if (v.mode != .normal and v.mode != .visual) return;
     const p = v.paneAt(x, y) orelse return;
     v.setFocus(p);
@@ -4960,6 +5002,7 @@ fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: c.gpointer) callconv(.c) void 
         q.hover = null;
         v.queueDraw();
     };
+    if (v.overPreview(x, y)) return v.setCursor(.default);
     const target = p orelse {
         v.hoverPreview(null);
         v.setCursor(.default);
@@ -4992,7 +5035,7 @@ fn onCloseRequest(_: ?*anyopaque, data: c.gpointer) callconv(.c) c.gboolean {
 
 fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
     const v = from(data);
-    if (v.sel_drag) return;
+    if (v.sel_drag or v.overPreview(x, y)) return;
     if (y < v.tabBarH()) {
         if (v.tabAt(x, @floatFromInt(c.gtk_widget_get_width(v.area)))) |i| v.selectTab(i);
         return;

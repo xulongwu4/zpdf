@@ -30,7 +30,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `t` | page grid: thumbnails of all pages |
 | `T` | thumbnail strip on the left side |
 | `f` | follow a link by its hint label |
-| `p` | preview a link by its hint label; Enter follows it, Esc dismisses it |
+| `p` | preview a link by its hint label; `j` / `k` scroll, Enter follows, Esc dismisses |
 | `+` `-` `z` | zoom in / out / 100% |
 | `s` `a` | fit width / fit page |
 | `/`, `n` `N` | search (smart case), next / previous match |
@@ -48,8 +48,11 @@ zig build test                    # unit tests (these do not need GTK)
 | `q` | close the pane; quits after the last one |
 
 Pause the pointer over a link to preview it, or press `p` and type its label.
-Internal links show an excerpt at the destination. External links show the URL
-without opening it. Move off the link to dismiss a hover preview.
+Internal links show an excerpt at the destination. Move into the preview to
+scroll with the wheel or touchpad. Scrolling stops at the page edges and leaves
+your reading position unchanged. In a keyboard preview, `j` and `k` scroll down
+and up, and Enter follows the original link. Move away from both the link and
+the popup to dismiss a hover preview. External links show the URL without opening it.
 
 ## Thumbnails
 
