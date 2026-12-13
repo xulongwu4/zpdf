@@ -17,8 +17,8 @@ const default_settings: config.Settings = .{};
 pub var settings: *const config.Settings = &default_settings;
 
 pub const Target = union(enum) {
-    /// `top` is in points from the top edge of the page.
-    page: struct { index: usize, top: ?f64 = null },
+    /// Coordinates in points from the top-left corner of the page.
+    page: struct { index: usize, top: ?f64 = null, left: ?f64 = null },
     uri: [:0]u8,
 
     pub fn deinit(self: Target, gpa: std.mem.Allocator) void {
@@ -639,7 +639,13 @@ pub const Document = struct {
         const idx: usize = @intCast(d.page_num - 1);
         const change_top = (d.flags & 0b10) != 0;
         const has_top = change_top and (d.type == c.POPPLER_DEST_XYZ or d.type == c.POPPLER_DEST_FITH or d.type == c.POPPLER_DEST_FITBH);
-        return .{ .page = .{ .index = idx, .top = if (has_top) @max(0, self.sizes[idx].h - d.top) else null } };
+        const change_left = (d.flags & 0b01) != 0;
+        const has_left = change_left and (d.type == c.POPPLER_DEST_XYZ or d.type == c.POPPLER_DEST_FITV or d.type == c.POPPLER_DEST_FITBV);
+        return .{ .page = .{
+            .index = idx,
+            .top = if (has_top) @max(0, self.sizes[idx].h - d.top) else null,
+            .left = if (has_left) @max(0, d.left) else null,
+        } };
     }
 
     fn loadOutline(self: *Document) ![]OutlineEntry {

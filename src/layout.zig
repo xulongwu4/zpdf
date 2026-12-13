@@ -103,22 +103,36 @@ pub fn fitPage(size: Size, viewport_w: f64, viewport_h: f64) f64 {
     return @max(0.05, @min(fitWidth(size.w, viewport_w), (viewport_h - 2 * pad) / size.h));
 }
 
-/// Full-width destination excerpt in pixels. A figure caption belongs near the
-/// bottom, but its start should still be visible even in a short pane.
-pub fn previewCrop(page: Size, top: ?f64, caption_bottom: ?f64, max_w: f64, max_h: f64) struct { scale: f64, y: f64, max_y: f64, w: f64, h: f64 } {
-    const scale = @min(ppu_100, max_w / page.w, 4096 / page.h);
+pub const PreviewCrop = struct {
+    w: f64 = 0,
+    h: f64 = 0,
+    x: f64 = 0,
+    y: f64 = 0,
+    max_x: f64 = 0,
+    max_y: f64 = 0,
+
+    pub fn scrollBy(self: *PreviewCrop, dx: f64, dy: f64) void {
+        self.x = std.math.clamp(self.x + dx, 0, self.max_x);
+        self.y = std.math.clamp(self.y + dy, 0, self.max_y);
+    }
+};
+
+/// Use the source pane's scale even when only a slice of the page fits.
+pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption_bottom: ?f64, space: Size) PreviewCrop {
     const limit: f64 = if (caption_bottom != null) 480 else 320;
-    const h = @min(limit, max_h, page.h * scale);
+    const w = @min(space.w, page.w * scale);
+    const h = @min(space.h, page.h * scale, limit * @max(1, scale / ppu_100));
+    var crop: PreviewCrop = .{
+        .w = w,
+        .h = h,
+        .max_x = page.w * scale - w,
+        .max_y = page.h * scale - h,
+    };
+    // Keep the caption near the bottom unless its start would be clipped.
     var y = (top orelse 0) * scale - 24;
     if (caption_bottom) |bottom| y = @min(y, bottom * scale + 12 - h);
-    const max_y = page.h * scale - h;
-    return .{
-        .scale = scale,
-        .y = std.math.clamp(y, 0, max_y),
-        .max_y = max_y,
-        .w = page.w * scale,
-        .h = h,
-    };
+    crop.scrollBy((left orelse 0) * scale - 12, y);
+    return crop;
 }
 
 pub fn previewRect(link: Rect, card: Size, w: f64, h: f64) Rect {
@@ -143,29 +157,48 @@ pub fn previewContains(link: Rect, card: ?Rect, x: f64, y: f64) bool {
 
 const t = std.testing;
 
-test "link preview fits the page width and clamps the excerpt to the destination page" {
-    const size: Size = .{ .w = 600, .h = 800 };
-    const first = previewCrop(size, null, null, 300, 200);
-    try std.testing.expectEqual(0.5, first.scale);
-    try std.testing.expectEqual(0, first.y);
-    try std.testing.expectEqual(200, first.h);
-    const middle = previewCrop(size, 400, null, 300, 200);
-    try std.testing.expect(middle.y < 200 and middle.y + middle.h > 200);
-    try std.testing.expectEqual(200, previewCrop(size, 825, null, 300, 200).y);
-    try std.testing.expectEqual(200, previewCrop(size, null, null, 150, 500).h);
-    try t.expectEqual(200, middle.max_y);
-    try t.expectEqual(0, previewCrop(size, null, null, 150, 500).max_y);
+test "link preview inherits pane zoom and clamps both axes" {
+    const page: Size = .{ .w = 600, .h = 800 };
+    const space: Size = .{ .w = 920, .h = 600 };
+    const fit = previewCrop(page, 1.5, null, null, null, space);
+    try t.expectEqual(900, fit.w);
+    try t.expectEqual(0, fit.max_x);
+    try t.expectEqual(0, fit.y);
+    const small = previewCrop(page, 0.25, null, 500, null, space);
+    try t.expectEqual(150, small.w);
+    try t.expectEqual(200, small.h);
+    try t.expectEqual(0, small.max_y);
+
+    var zoomed = previewCrop(page, 2, 100, 400, null, space);
+    try t.expectEqual(920, zoomed.w);
+    try t.expectEqual(188, zoomed.x);
+    try t.expectEqual(776, zoomed.y);
+    try t.expectEqual(480, zoomed.h);
+    zoomed.scrollBy(1000, 1000);
+    try t.expectEqual(280, zoomed.x);
+    try t.expectEqual(1120, zoomed.y);
+    zoomed.scrollBy(-2000, -2000);
+    try t.expectEqual(0, zoomed.x);
+    try t.expectEqual(0, zoomed.y);
+    const edge = previewCrop(page, 8, 600, 825, null, space);
+    try t.expectEqual(3880, edge.x);
+    try t.expectEqual(5800, edge.y);
 }
 
 test "figure preview leaves room above the caption without losing its start" {
     const page: Size = .{ .w = 600, .h = 1000 };
-    const figure = previewCrop(page, 600, 630, 600, 700);
+    const space: Size = .{ .w = 600, .h = 700 };
+    const figure = previewCrop(page, 1, null, 600, 630, space);
     try t.expectEqual(480, figure.h);
     try t.expectEqual(630 + 12, figure.y + figure.h);
-    try t.expectEqual(0, previewCrop(page, 50, 70, 600, 700).y);
-    try t.expectEqual(320, previewCrop(page, 600, null, 600, 700).h);
-    const small = previewCrop(page, 600, 680, 300, 36);
+    try t.expectEqual(0, previewCrop(page, 1, null, 50, 70, space).y);
+    try t.expectEqual(320, previewCrop(page, 1, null, 600, null, space).h);
+    const small = previewCrop(page, 0.5, null, 600, 680, .{ .w = 300, .h = 36 });
     try t.expect(small.y <= 300 and small.y + small.h >= 300);
+    const enlarged = previewCrop(page, 2, 350, 600, 630, space);
+    try t.expectEqual(700, enlarged.h);
+    try t.expectEqual(600, enlarged.x);
+    try t.expectEqual(1272, enlarged.y + enlarged.h);
 }
 
 test "link preview opens below the link or flips above and stays in the pane" {

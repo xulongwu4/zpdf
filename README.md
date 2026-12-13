@@ -48,12 +48,14 @@ zig build test                    # unit tests (these do not need GTK)
 | `q` | close the pane; quits after the last one |
 
 Pause the pointer over a link to preview it, or press `p` and type its label.
-Internal links show an excerpt at the destination. For numbered `Figure` or `Fig.`
-captions, the preview shows more of the page above the caption. Move into the
-preview to scroll with the wheel or touchpad. Scrolling stops at the page edges
-and leaves your reading position unchanged. In a keyboard preview, `j` and `k` scroll down
-and up, and Enter follows the original link. Move away from both the link and
-the popup to dismiss a hover preview. External links show the URL without opening it.
+Internal previews use the pane's zoom and widen to fit the pane if needed.
+For numbered `Figure` or `Fig.` captions, the preview shows more of the page
+above the caption. Scroll inside the preview with the wheel or touchpad.
+In a keyboard preview, use `h` / `l` to scroll left / right and `j` / `k` to
+scroll down / up. Scrolling stops at the page edges and leaves your reading
+position unchanged. Enter follows the original link. Move away from both
+the link and the popup to dismiss a hover preview. External links show the
+URL without opening it.
 
 ## Thumbnails
 

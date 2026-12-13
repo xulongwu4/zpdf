@@ -101,10 +101,8 @@ const LinkPreview = struct {
     target: docmod.Target,
     keyboard: bool,
     surface: ?*c.cairo_surface_t = null,
-    image_size: L.Size = .{ .w = 0, .h = 0 },
+    crop: L.PreviewCrop = .{},
     card: ?L.Rect = null,
-    scroll: f64 = 0,
-    max_scroll: f64 = 0,
 };
 
 const AnnotRef = struct { page: usize, idx: usize };
@@ -1569,10 +1567,15 @@ pub const Viewer = struct {
         if (special == null and ch == 0) return false;
         const key: input.Key = .{ .char = ch, .special = special, .ctrl = (state & c.GDK_CONTROL_MASK) != 0 };
         if (v.preview) |preview| {
-            if (preview.keyboard and preview.surface != null and !key.ctrl and (ch == 'j' or ch == 'k')) {
+            if (preview.keyboard and preview.surface != null and !key.ctrl) {
                 const step = v.cfg.settings.scroll_step;
-                v.scrollPreview(if (ch == 'j') step else -step);
-                return true;
+                switch (ch) {
+                    'h' => return v.scrollPreview(-step, 0),
+                    'l' => return v.scrollPreview(step, 0),
+                    'j' => return v.scrollPreview(0, step),
+                    'k' => return v.scrollPreview(0, -step),
+                    else => {},
+                }
             }
         }
         const follow_link = v.preview != null and v.preview.?.keyboard and special == .enter;
@@ -3052,16 +3055,16 @@ pub const Viewer = struct {
             if (dest.top) |top| {
                 if (v.pageText(l, dest.index)) |pt| caption_bottom = pt.figureCaptionBottom(top);
             }
-            const crop = L.previewCrop(size, dest.top, caption_bottom, @min(720, v.p.vw - 40), space - 68);
-            const density = @min(v.device_scale, 4096 / (@max(size.w, size.h) * crop.scale));
+            const scale = l.lay.ppu;
+            const crop = L.previewCrop(size, scale, dest.left, dest.top, caption_bottom, .{ .w = v.p.vw - 40, .h = space - 68 });
+            // Bound the raster, not the displayed zoom.
+            const density = @min(v.device_scale, 4096 / (@max(size.w, size.h) * scale));
             // Keep the page so scrolling only changes which pixels we paint.
-            if (l.buf.doc.render(dest.index, crop.scale * density, false)) |sf| {
+            if (l.buf.doc.render(dest.index, scale * density, false)) |sf| {
                 v.recolorOverlay(sf);
                 c.cairo_surface_set_device_scale(sf, density, density);
                 v.preview.?.surface = sf;
-                v.preview.?.image_size = .{ .w = crop.w, .h = crop.h };
-                v.preview.?.scroll = crop.y;
-                v.preview.?.max_scroll = crop.max_y;
+                v.preview.?.crop = crop;
             }
         }
         v.queueDraw();
@@ -3073,10 +3076,10 @@ pub const Viewer = struct {
         return card.contains(x - preview.pane.x, y - preview.pane.y);
     }
 
-    fn scrollPreview(v: *Viewer, delta: f64) void {
-        const preview = &v.preview.?;
-        preview.scroll = std.math.clamp(preview.scroll + delta, 0, preview.max_scroll);
+    fn scrollPreview(v: *Viewer, dx: f64, dy: f64) bool {
+        v.preview.?.crop.scrollBy(dx, dy);
         v.queueDraw();
+        return true;
     }
 
     fn hoverPreview(v: *Viewer, pane: ?*Pane) void {
@@ -3649,8 +3652,8 @@ pub const Viewer = struct {
         c.pango_layout_get_pixel_size(lay, &tw, &th);
         const header = @as(f64, @floatFromInt(th)) + 20;
         const card = L.previewRect(preview.anchor, .{
-            .w = @max(preview.image_size.w, @as(f64, @floatFromInt(tw))) + 24,
-            .h = if (preview.surface != null) header + preview.image_size.h + 8 else header,
+            .w = @max(preview.crop.w, @as(f64, @floatFromInt(tw))) + 24,
+            .h = if (preview.surface != null) header + preview.crop.h + 8 else header,
         }, w, h);
         preview.card = card;
         cardBg(cr, card.x, card.y, card.w, card.h, 10);
@@ -3660,8 +3663,8 @@ pub const Viewer = struct {
         if (preview.surface) |sf| {
             const x = v.snap(card.x + 12);
             const y = v.snap(card.y + header - 4);
-            c.cairo_set_source_surface(cr, sf, x, y - v.snap(preview.scroll));
-            c.cairo_rectangle(cr, x, y, preview.image_size.w, preview.image_size.h);
+            c.cairo_set_source_surface(cr, sf, x - v.snap(preview.crop.x), y - v.snap(preview.crop.y));
+            c.cairo_rectangle(cr, x, y, preview.crop.w, preview.crop.h);
             c.cairo_fill(cr);
         }
     }
@@ -4264,7 +4267,7 @@ pub const Viewer = struct {
             };
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
         } else if (v.preview != null and v.preview.?.keyboard) {
-            const tip = if (v.preview.?.surface != null) "j k scroll   \u{21b5} follow   esc close" else "\u{21b5} follow   esc close";
+            const tip = if (v.preview.?.surface != null) "h j k l scroll   \u{21b5} follow   esc close" else "\u{21b5} follow   esc close";
             rx -= drawRight(cr, tip, v.f_ui, rx, mid, theme.muted) + 18;
         } else if (l) |ld| {
             const zoom_word: []const u8 = switch (v.p.zoom_mode) {
@@ -4848,10 +4851,10 @@ fn onScroll(ctrl: ?*anyopaque, dx: f64, dy: f64, data: c.gpointer) callconv(.c) 
     const v = from(data);
     const state = c.gtk_event_controller_get_current_event_state(@ptrCast(ctrl));
     const wheel = c.gtk_event_controller_scroll_get_unit(@ptrCast(ctrl)) == c.GDK_SCROLL_UNIT_WHEEL;
-    const step_px = if (wheel) dy * v.cfg.settings.scroll_step * 1.25 else dy;
+    const factor = if (wheel) v.cfg.settings.scroll_step * 1.25 else 1;
+    const step_px = dy * factor;
     if (v.overPreview(v.ptr_x, v.ptr_y)) {
-        v.scrollPreview(step_px);
-        return 1;
+        return @intFromBool(v.scrollPreview(dx * factor, step_px));
     }
     v.clearPreview();
     // The pane under the pointer scrolls, focused or not.
