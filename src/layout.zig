@@ -140,12 +140,14 @@ pub fn previewCrop(page: Size, scale: f64, left: ?f64, top: ?f64, caption: ?Rect
     return crop;
 }
 
+pub const preview_margin: f64 = 16;
+
 pub fn previewRect(link: Rect, card: Size, w: f64, h: f64) Rect {
     const below = link.y + link.h + 8;
-    const y = if (below + card.h <= h - 8) below else link.y - card.h - 8;
+    const y = if (below + card.h <= h - preview_margin) below else link.y - card.h - 8;
     return .{
-        .x = std.math.clamp(link.x, 8, @max(8, w - card.w - 8)),
-        .y = std.math.clamp(y, 8, @max(8, h - card.h - 8)),
+        .x = std.math.clamp(link.x, preview_margin, @max(preview_margin, w - card.w - preview_margin)),
+        .y = std.math.clamp(y, preview_margin, @max(preview_margin, h - card.h - preview_margin)),
         .w = card.w,
         .h = card.h,
     };
@@ -213,9 +215,13 @@ test "link preview opens below the link or flips above and stays in the pane" {
     const link: Rect = .{ .x = 380, .y = 50, .w = 20, .h = 15 };
     const card: Size = .{ .w = 250, .h = 100 };
     const below = previewRect(link, card, 400, 300);
-    try std.testing.expect(below.y > 65 and below.x + below.w <= 400);
+    try t.expectEqual(73, below.y); // Keep 8 px between the link and the preview.
+    try t.expectEqual(384, below.x + below.w);
     const above = previewRect(.{ .x = -5, .y = 280, .w = 20, .h = 12 }, card, 400, 300);
-    try std.testing.expect(above.y + above.h < 280 and above.x >= 0);
+    try t.expectEqual(16, above.x);
+    try t.expectEqual(272, above.y + above.h);
+    const tight = previewRect(.{ .x = 20, .y = 150, .w = 20, .h = 15 }, card, 400, 285);
+    try t.expectEqual(42, tight.y); // Flip rather than crowd the pane's bottom edge.
 }
 
 test "hover can cross the gap between a link and its preview in either direction" {

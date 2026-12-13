@@ -3037,6 +3037,9 @@ pub const Viewer = struct {
         }
     }
 
+    // Pane margins plus the card's 12 px padding on each side.
+    const preview_inset = L.preview_margin + 12;
+
     /// Takes ownership of the target. Only following a link changes jump history.
     fn showPreview(v: *Viewer, link: docmod.Link, keyboard: bool) void {
         const l = v.doc() orelse return link.target.deinit(v.gpa);
@@ -3048,7 +3051,9 @@ pub const Viewer = struct {
         };
         const anchor = v.preview.?.anchor;
         const space = @max(anchor.y, v.p.vh - anchor.y - anchor.h);
-        if (link.target == .page and v.p.vw > 40 and space > 68) {
+        const max_w = v.p.vw - 2 * preview_inset;
+        const max_h = space - L.preview_margin - 60; // Link gap, header and padding.
+        if (link.target == .page and max_w > 0 and max_h > 0) {
             const dest = link.target.page;
             const size = l.lay.sizes[dest.index];
             var caption: ?L.Rect = null;
@@ -3056,7 +3061,7 @@ pub const Viewer = struct {
                 if (v.pageText(l, dest.index)) |pt| caption = pt.figureCaption(top);
             }
             const scale = l.lay.ppu;
-            const crop = L.previewCrop(size, scale, dest.left, dest.top, caption, .{ .w = v.p.vw - 40, .h = space - 68 });
+            const crop = L.previewCrop(size, scale, dest.left, dest.top, caption, .{ .w = max_w, .h = max_h });
             const render_scale = v.renderScale(l, dest.index);
             const density = render_scale / scale;
             // Keep the page so scrolling only changes which pixels we paint.
@@ -3645,7 +3650,7 @@ pub const Viewer = struct {
             .page => |p| std.fmt.bufPrint(&buf, "Page {d}", .{p.index + 1}) catch return,
             .uri => |u| u,
         };
-        const lay = wrapLayout(cr, title, v.f_ui, @min(456, w - 40), 3) orelse return;
+        const lay = wrapLayout(cr, title, v.f_ui, @min(456, w - 2 * preview_inset), 3) orelse return;
         defer c.g_object_unref(lay);
         var tw: c_int = 0;
         var th: c_int = 0;
