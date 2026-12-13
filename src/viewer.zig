@@ -3661,7 +3661,7 @@ pub const Viewer = struct {
             .h = if (preview.surface != null) header + preview.crop.h + 8 else header,
         }, w, h);
         preview.card = card;
-        cardBg(cr, card.x, card.y, card.w, card.h, 10);
+        cardBg(cr, card.x, card.y, card.w, card.h, 10, .soft);
         setColor(cr, theme.fg, 1);
         c.cairo_move_to(cr, card.x + 12, card.y + 10);
         c.pango_cairo_show_layout(cr, lay);
@@ -3693,7 +3693,7 @@ pub const Viewer = struct {
         var cy = ay + a.rect.h * ppu + 8;
         if (cy + ch > v.p.vh - 8) cy = ay - ch - 8;
         cy = @max(8, cy);
-        cardBg(cr, cx, cy, cw, ch, 10);
+        cardBg(cr, cx, cy, cw, ch, 10, .hard);
         c.cairo_arc(cr, cx + 20, cy + 22, 4.5, 0, 2 * pi);
         setRgb8(cr, a.color orelse docmod.settings.note_color);
         c.cairo_fill(cr);
@@ -4634,10 +4634,20 @@ fn sidePanelWidth(w: f64, frac: f64, max: f64) f64 {
 }
 
 /// Card background: shadow, fill and hairline border.
-fn cardBg(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
-    c.cairo_set_source_rgba(cr, 0, 0, 0, 0.4);
-    roundRect(cr, x, y + 4, w, h, r);
-    c.cairo_fill(cr);
+fn cardBg(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64, shadow: enum { soft, hard }) void {
+    if (shadow == .soft) {
+        // Fade out toward the pane edge within the preview's 16 px margin.
+        for (0..14) |i| {
+            const spread: f64 = @floatFromInt(i + 1);
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.10 * (15 - spread) / 14);
+            roundRect(cr, x - spread, y + 2 - spread, w + 2 * spread, h + 2 * spread, r + spread);
+            c.cairo_fill(cr);
+        }
+    } else {
+        c.cairo_set_source_rgba(cr, 0, 0, 0, 0.4);
+        roundRect(cr, x, y + 4, w, h, r);
+        c.cairo_fill(cr);
+    }
     roundRect(cr, x, y, w, h, r);
     setColor(cr, theme.panel_hi, 0.98);
     c.cairo_fill_preserve(cr);
