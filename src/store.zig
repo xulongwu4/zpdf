@@ -1,11 +1,12 @@
-//! Sidecar annotation store. Annotations made in zpdf are kept in one JSON
-//! file per document, named after the SHA-256 of the file's bytes, so they
-//! follow the content when the file is moved, renamed or copied. The PDF
-//! itself only changes on `:w`.
+//! Sidecar annotation store. Annotations and bookmarks made in zpdf are kept
+//! in one JSON file per document, named after the SHA-256 of the file's bytes,
+//! so they follow the content when the file is moved, renamed or copied. The
+//! PDF itself only changes on `:w`.
 const std = @import("std");
 const config = @import("config.zig");
+const bmarks = @import("bookmarks.zig");
 
-pub const version: u32 = 2;
+pub const version: u32 = 3;
 
 /// A stored annotation, in PDF coordinates (points, origin bottom-left).
 pub const Entry = struct {
@@ -39,6 +40,7 @@ pub const File = struct {
     /// Where the document was last opened. Informational only.
     path: []const u8 = "",
     annotations: []const Entry = &.{},
+    bookmarks: []const bmarks.Bookmark = &.{},
 };
 
 /// Lower-case hex SHA-256 of `data`.
@@ -125,6 +127,23 @@ test "ink round trip" {
     try t.expectEqualStrings("#ffeeee", p.value.annotations[1].interior.?);
 }
 
+test "bookmarks round trip" {
+    const marks = [_]bmarks.Bookmark{
+        .{ .name = "a", .page = 0, .offset = -3.5 },
+        .{ .name = "chapter \"2\"", .page = 41, .offset = 120 },
+    };
+    const text = try encode(t.allocator, .{ .bookmarks = &marks });
+    defer t.allocator.free(text);
+    const p = try decode(t.allocator, text);
+    defer p.deinit();
+    try t.expectEqual(@as(usize, 0), p.value.annotations.len);
+    try t.expectEqual(@as(usize, 2), p.value.bookmarks.len);
+    try t.expectEqualStrings("a", p.value.bookmarks[0].name);
+    try t.expectEqual(@as(f64, -3.5), p.value.bookmarks[0].offset);
+    try t.expectEqualStrings("chapter \"2\"", p.value.bookmarks[1].name);
+    try t.expectEqual(@as(u32, 41), p.value.bookmarks[1].page);
+}
+
 test "defaults and unknown fields" {
     const p = try decode(t.allocator,
         \\{"annotations":[{"page":1,"type":"note","rect":[0,0,20,20],"future":true}]}
@@ -132,6 +151,7 @@ test "defaults and unknown fields" {
     defer p.deinit();
     try t.expectEqual(Entry.Type.note, p.value.annotations[0].type);
     try t.expectEqualStrings("", p.value.annotations[0].contents);
+    try t.expectEqual(@as(usize, 0), p.value.bookmarks.len);
     try t.expectError(error.UnsupportedVersion, decode(t.allocator, "{\"version\":99}"));
 }
 

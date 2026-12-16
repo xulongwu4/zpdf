@@ -55,6 +55,10 @@ pub const Action = enum {
     word_hints,
     visual,
     annots,
+    bookmarks,
+    /// The key after it names the mark (a-z): see `Result.mark`.
+    set_mark,
+    goto_mark,
     thumbnails,
     thumb_strip,
     draw,
@@ -82,7 +86,13 @@ pub const Action = enum {
     pane_to_tab,
 };
 
-pub const Result = struct { action: Action, count: ?u32 = null };
+pub const Result = struct {
+    action: Action,
+    count: ?u32 = null,
+    /// The mark's letter, for `set_mark` and `goto_mark`. For `goto_mark` it
+    /// can also be `'`: the position before the last jump.
+    mark: u8 = 0,
+};
 
 /// A user key binding; it overrides the built-in meaning of `key`.
 pub const Binding = struct { key: Key, action: Action };
@@ -92,15 +102,32 @@ pub const Parser = struct {
     pending_g: bool = false,
     /// After Ctrl+w: the next key is a window command.
     pending_w: bool = false,
+    /// After `set_mark` or `goto_mark`: the next key names the mark.
+    pending_mark: ?Action = null,
     bindings: []const Binding = &.{},
 
     pub fn reset(self: *Parser) void {
         self.count = null;
         self.pending_g = false;
         self.pending_w = false;
+        self.pending_mark = null;
     }
 
     pub fn feed(self: *Parser, key: Key) Result {
+        if (self.pending_mark) |action| {
+            self.reset();
+            if (action == .goto_mark and !key.ctrl and key.special == null and key.char == '\'') return .{ .action = action, .mark = '\'' };
+            // Anything but a-z cancels.
+            if (key.ctrl or key.special != null or key.char < 'a' or key.char > 'z') return .{ .action = .none };
+            return .{ .action = action, .mark = @intCast(key.char) };
+        }
+        const r = self.step(key);
+        if (r.action != .set_mark and r.action != .goto_mark) return r;
+        self.pending_mark = r.action;
+        return .{ .action = .pending };
+    }
+
+    fn step(self: *Parser, key: Key) Result {
         const count = self.count;
         const was_g = self.pending_g;
         const was_w = self.pending_w;
@@ -201,6 +228,9 @@ pub const Parser = struct {
             ';' => .word_hints,
             'v' => .visual,
             'A' => .annots,
+            'B' => .bookmarks,
+            'm' => .set_mark,
+            '\'' => .goto_mark,
             't' => .thumbnails,
             'T' => .thumb_strip,
             'D' => .draw,
@@ -241,12 +271,13 @@ pub const Parser = struct {
         };
     }
 
-    /// Text describing the pending keys, e.g. "12g".
+    /// Text describing the pending keys, e.g. "12g" or "m".
     pub fn pendingText(self: Parser, buf: []u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
         if (self.count) |n| w.print("{d}", .{n}) catch {};
         if (self.pending_g) w.writeByte('g') catch {};
         if (self.pending_w) w.writeAll("^W") catch {};
+        if (self.pending_mark) |a| w.writeByte(if (a == .set_mark) 'm' else '\'') catch {};
         return w.buffered();
     }
 };
@@ -282,6 +313,11 @@ pub const Command = union(enum) {
     fullscreen,
     reload: bool,
     annots,
+    /// The bookmark's name.
+    bmark: []const u8,
+    bdelete: []const u8,
+    bjump: []const u8,
+    bookmarks,
     /// A zpdfrc line: set, map or unmap.
     config: []const u8,
 };
@@ -347,6 +383,10 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "fs", "fullscreen" })) return .fullscreen;
     if (eq(name, &.{ "reload", "r" })) return .{ .reload = force };
     if (eq(name, &.{ "annots", "annotations", "notes" })) return .annots;
+    if (eq(name, &.{"bmark"})) return .{ .bmark = arg };
+    if (eq(name, &.{ "bdelete", "bdel" })) return .{ .bdelete = arg };
+    if (eq(name, &.{"bjump"})) return .{ .bjump = arg };
+    if (eq(name, &.{ "bmarks", "blist", "bookmarks" })) return .bookmarks;
     if (eq(word, &.{ "set", "se", "map", "nmap", "noremap", "nnoremap", "unmap", "nunmap" })) return .{ .config = s };
     return .unknown;
 }
@@ -398,6 +438,36 @@ test "pending state" {
     try t.expectEqualStrings("", p.pendingText(&buf));
 }
 
+test "marks" {
+    var p: Parser = .{};
+    try t.expectEqual(Action.bookmarks, p.feed(.ch('B')).action);
+    try t.expectEqual(Action.pending, p.feed(.ch('m')).action);
+    var buf: [16]u8 = undefined;
+    try t.expectEqualStrings("m", p.pendingText(&buf));
+    const set = p.feed(.ch('a'));
+    try t.expectEqual(Action.set_mark, set.action);
+    try t.expectEqual(@as(u8, 'a'), set.mark);
+    try t.expectEqualStrings("", p.pendingText(&buf));
+    try t.expectEqual(Action.pending, p.feed(.ch('\'')).action);
+    try t.expectEqualStrings("'", p.pendingText(&buf));
+    const jump = p.feed(.ch('z'));
+    try t.expectEqual(Action.goto_mark, jump.action);
+    try t.expectEqual(@as(u8, 'z'), jump.mark);
+    // `''` is the position before the last jump; `m'` is nothing.
+    try t.expectEqual(@as(u8, '\''), feedStr(&p, "''").mark);
+    try t.expectEqual(Action.none, feedStr(&p, "m'").action);
+    // Anything but a-z cancels, and the key is not run.
+    try t.expectEqual(Action.none, feedStr(&p, "m1").action);
+    try t.expectEqual(Action.none, feedStr(&p, "'J").action);
+    _ = p.feed(.ch('m'));
+    try t.expectEqual(Action.none, p.feed(.sp(.escape)).action);
+    try t.expectEqual(Action.scroll_down, p.feed(.ch('j')).action);
+    // The mark name is not looked up in the bindings, and a bound key can start a mark.
+    p.bindings = &.{ .{ .key = .ch('a'), .action = .quit }, .{ .key = .ch('x'), .action = .goto_mark } };
+    try t.expectEqual(Action.set_mark, feedStr(&p, "ma").action);
+    try t.expectEqual(@as(u8, 'a'), feedStr(&p, "xa").mark);
+}
+
 test "tabs and windows" {
     var p: Parser = .{};
     try t.expectEqual(Action.tab_next, feedStr(&p, "gt").action);
@@ -447,6 +517,12 @@ test "commands" {
     try t.expectEqual(@as(f64, 150), parseCommand("zoom 150%").zoom);
     try t.expectEqual(Command.fit_page, parseCommand("fit page"));
     try t.expectEqualStrings("/tmp/a b.pdf", parseCommand("open /tmp/a b.pdf").open.path);
+    try t.expectEqualStrings("chapter 2", parseCommand("bmark  chapter 2 ").bmark);
+    try t.expectEqualStrings("a", parseCommand("bdelete a").bdelete);
+    try t.expectEqualStrings("a", parseCommand("bjump a").bjump);
+    try t.expectEqualStrings("", parseCommand("bmark").bmark);
+    try t.expectEqual(Command.bookmarks, parseCommand("bmarks"));
+    try t.expectEqual(Command.bookmarks, parseCommand("blist"));
     try t.expectEqual(Command.unknown, parseCommand("zoom -3"));
     try t.expectEqual(Command.unknown, parseCommand("bogus"));
     try t.expectEqual(Command.empty, parseCommand("   "));

@@ -12,6 +12,7 @@ const recolor = @import("recolor.zig");
 const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
+const bmarks = @import("bookmarks.zig");
 const thumbs = @import("thumbs.zig");
 const completion = @import("complete.zig");
 const Document = docmod.Document;
@@ -23,7 +24,7 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, move, thumbs, draw };
+const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, bookmarks, move, thumbs, draw };
 
 /// Draw-mode tools.
 const Tool = enum {
@@ -150,7 +151,8 @@ const Move = struct {
 
 const Cursor = enum { default, text, move, crosshair };
 
-/// A document and its annotation state, shared by every pane that shows it.
+/// A document with its annotation state and bookmarks, shared by every pane
+/// that shows it.
 const Buffer = struct {
     doc: Document,
     /// Loaded on demand per page.
@@ -166,6 +168,8 @@ const Buffer = struct {
     hash: ?[64]u8 = null,
     /// Annotations made in zpdf and kept in the store, not yet in the PDF.
     stored: std.ArrayList(Stored) = .empty,
+    /// Kept in the store only: `:w` does not write them into the file.
+    bookmarks: bmarks.List = .empty,
     /// Page thumbnails, shared by the grid and the strip.
     thumbs: []?Cached = &.{},
     /// Height of a thumbnail box for this document's page shapes.
@@ -199,6 +203,7 @@ const Buffer = struct {
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         self.clearStored(gpa);
+        bmarks.deinit(&self.bookmarks, gpa);
         for (self.thumbs) |e| if (e) |x| x.free();
         gpa.free(self.thumbs);
         for (self.texts) |*t| if (t.*) |*x| x.deinit(gpa);
@@ -326,6 +331,8 @@ pub const Viewer = struct {
 
     outline_sel: usize = 0,
     outline_top: usize = 0,
+    bmark_sel: usize = 0,
+    bmark_top: usize = 0,
 
     /// Thumbnail grid (`t`): selected page, scroll offset, typed count.
     thumb_sel: usize = 0,
@@ -700,7 +707,7 @@ pub const Viewer = struct {
         return store.filePath(buf, std.mem.span(c.g_get_user_data_dir()), hex) catch null;
     }
 
-    /// Hashes the file and adds the annotations stored for that content.
+    /// Hashes the file and adds the annotations and bookmarks stored for that content.
     fn loadStore(v: *Viewer, b: *Buffer) void {
         b.hash = hashFile(b.doc.path.ptr) orelse return;
         var pbuf: [4096]u8 = undefined;
@@ -726,19 +733,27 @@ pub const Viewer = struct {
                 skipped += 1;
             };
         }
+        for (parsed.value.bookmarks) |m| {
+            if (m.name.len == 0 or m.page >= b.doc.pages.len or !std.math.isFinite(m.offset)) continue;
+            _ = bmarks.set(&b.bookmarks, v.gpa, m.name, m.page, m.offset) catch break;
+        }
         if (skipped > 0) v.toast("Skipped {d} stored annotation{s} that did not fit this document", .{ skipped, if (skipped == 1) "" else "s" });
     }
 
-    /// Writes `b`'s stored annotations, or removes the file when there are none.
-    fn saveStore(v: *Viewer, b: *Buffer) void {
+    fn removeStore(b: *const Buffer) void {
         var pbuf: [4096]u8 = undefined;
         const path = storePath(b, &pbuf) orelse return;
-        if (b.stored.items.len == 0) {
-            const f = c.g_file_new_for_path(path.ptr);
-            defer c.g_object_unref(f);
-            _ = c.g_file_delete(f, null, null);
-            return;
-        }
+        const f = c.g_file_new_for_path(path.ptr);
+        defer c.g_object_unref(f);
+        _ = c.g_file_delete(f, null, null);
+    }
+
+    /// Writes `b`'s stored annotations and bookmarks, or removes the file
+    /// when there are none.
+    fn saveStore(v: *Viewer, b: *Buffer) void {
+        if (b.stored.items.len == 0 and b.bookmarks.items.len == 0) return removeStore(b);
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(b, &pbuf) orelse return;
         var arena = std.heap.ArenaAllocator.init(v.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -747,14 +762,14 @@ pub const Viewer = struct {
             const e = (b.doc.exportAnnot(a, o.page, o.obj) catch null) orelse continue;
             entries.append(a, e) catch return v.toast("Out of memory", .{});
         }
-        const text = store.encode(a, .{ .path = b.doc.path, .annotations = entries.items }) catch return v.toast("Out of memory", .{});
+        const text = store.encode(a, .{ .path = b.doc.path, .annotations = entries.items, .bookmarks = b.bookmarks.items }) catch return v.toast("Out of memory", .{});
         var dbuf: [4096]u8 = undefined;
         const dir = store.dirPath(&dbuf, std.mem.span(c.g_get_user_data_dir())) catch return;
         _ = c.g_mkdir_with_parents(dir.ptr, 0o700);
         var gerr: [*c]c.GError = null;
         if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), &gerr) == 0) {
             const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
-            v.toast("Cannot store annotations: {s}", .{msg});
+            v.toast("Cannot write the store: {s}", .{msg});
             if (gerr) |e| c.g_error_free(e);
         }
     }
@@ -1323,6 +1338,17 @@ pub const Viewer = struct {
         v.p.jumps_len += 1;
     }
 
+    /// `''`: goes to the position before the last jump and puts this one in
+    /// its place, so that a second `''` returns.
+    fn jumpSwap(v: *Viewer) void {
+        const l = v.doc() orelse return;
+        if (v.p.jumps_len == 0) return v.toast("Jump list is empty", .{});
+        const last = &v.p.jumps[v.p.jumps_len - 1];
+        const y = l.lay.resolve(last.*);
+        last.* = l.lay.anchor(v.p.ty);
+        v.scrollTo(v.p.tx, y, true);
+    }
+
     fn jumpBack(v: *Viewer) void {
         const l = v.doc() orelse return;
         if (v.p.jumps_len == 0) return v.toast("Jump list is empty", .{});
@@ -1592,6 +1618,7 @@ pub const Viewer = struct {
             .outline => v.outlineKey(key),
             .visual => v.visualKey(key),
             .annots => v.annotsKey(key),
+            .bookmarks => v.bookmarksKey(key),
             .move => v.moveKey(key),
             .thumbs => v.thumbKey(key),
             .draw => v.drawKey(key),
@@ -1657,6 +1684,9 @@ pub const Viewer = struct {
             .word_hints => v.startWordHints(false),
             .visual => v.startVisual(),
             .annots => v.openAnnots(),
+            .bookmarks => v.openBookmarks(),
+            .set_mark => v.setBookmark(&.{r.mark}),
+            .goto_mark => if (r.mark == '\'') v.jumpSwap() else v.gotoBookmark(&.{r.mark}),
             .thumbnails => v.openThumbs(),
             .thumb_strip => v.toggleStrip(),
             .draw => v.enterDraw(),
@@ -1781,6 +1811,7 @@ pub const Viewer = struct {
             .none => &.{},
             .list => |list| completion.filter(a, list, ctx.word) catch &.{},
             .path => listFiles(a, ctx.word) catch &.{},
+            .bookmark => v.listBookmarks(a, ctx.word) catch &.{},
             .font => |f| listFonts(a, ctx.word, f.mono) catch &.{},
         };
         v.comp_start = ctx.start;
@@ -1794,6 +1825,17 @@ pub const Viewer = struct {
         if (common.len > ctx.word.len) return v.setWord(common);
         v.comp_idx = 0;
         v.setWord(items[0]);
+    }
+
+    /// The names of the document's bookmarks that start with `word`, sorted.
+    fn listBookmarks(v: *Viewer, a: std.mem.Allocator, word: []const u8) ![]const []const u8 {
+        const l = v.doc() orelse return &.{};
+        var out: std.ArrayList([]const u8) = .empty;
+        for (l.buf.bookmarks.items) |m| {
+            if (std.mem.startsWith(u8, m.name, word)) try out.append(a, try a.dupe(u8, m.name));
+        }
+        std.mem.sort([]const u8, out.items, {}, lessStr);
+        return out.items;
     }
 
     /// Replaces the word being completed with `word`.
@@ -1837,6 +1879,10 @@ pub const Viewer = struct {
             .tab_next => |k| v.gotoTab(k),
             .tab_prev => |k| v.cycleTab(false, k),
             .annots => v.openAnnots(),
+            .bookmarks => v.openBookmarks(),
+            .bmark => |name| v.setBookmark(name),
+            .bdelete => |name| v.deleteBookmark(name),
+            .bjump => |name| v.gotoBookmark(name),
             .page => |n| v.gotoPage(n -| 1, null, true),
             .zoom => |z| v.setZoom(z),
             .fit_width => v.setFit(.fit_width),
@@ -1886,12 +1932,14 @@ pub const Viewer = struct {
         };
         if (std.mem.eql(u8, target, l.buf.doc.path)) {
             // The stored annotations are now part of the file, whose content
-            // (and so its store key) changed: retire the old entry.
+            // (and so its store key) changed: retire the old entry. Bookmarks
+            // are not in the file, so they move to the new key.
             const b = l.buf;
             b.dirty = false;
             b.clearStored(v.gpa);
-            v.saveStore(b);
+            removeStore(b);
             b.hash = hashFile(b.doc.path.ptr);
+            if (b.bookmarks.items.len > 0) v.saveStore(b);
         }
         v.toast("Saved {s}", .{std.fs.path.basename(target)});
         return true;
@@ -2008,6 +2056,105 @@ pub const Viewer = struct {
         const l = v.doc() orelse return;
         v.mode = .normal;
         if (l.buf.doc.outline[v.outline_sel].target) |t| v.follow(t);
+    }
+
+    // ── bookmarks ───────────────────────────────────────────────────────
+
+    /// Puts the bookmark `name` at the current position, moving it when it exists.
+    fn setBookmark(v: *Viewer, name: []const u8) void {
+        const l = v.doc() orelse return v.toast("No document", .{});
+        if (name.len == 0) return v.toast("Missing bookmark name", .{});
+        const page = v.currentPage();
+        const offset = (v.p.ty - l.lay.offsets[page]) / l.lay.ppu;
+        _ = bmarks.set(&l.buf.bookmarks, v.gpa, name, @intCast(page), offset) catch return v.toast("Out of memory", .{});
+        if (l.buf.hash == null) return v.toast("Bookmark {s} set for this session only: the store is unavailable", .{name});
+        v.saveStore(l.buf);
+        v.toast("Bookmark {s} set on page {d}", .{ name, page + 1 });
+    }
+
+    /// Index of the bookmark `name`; reports when there is none.
+    fn findBookmark(v: *Viewer, l: *Loaded, name: []const u8) ?usize {
+        if (bmarks.find(l.buf.bookmarks.items, name)) |i| return i;
+        if (name.len == 0) v.toast("Missing bookmark name", .{}) else v.toast("No bookmark {s}", .{name});
+        return null;
+    }
+
+    fn gotoBookmark(v: *Viewer, name: []const u8) void {
+        const l = v.doc() orelse return v.toast("No document", .{});
+        v.jumpToBookmark(l, v.findBookmark(l, name) orelse return);
+    }
+
+    fn jumpToBookmark(v: *Viewer, l: *Loaded, i: usize) void {
+        const m = l.buf.bookmarks.items[i];
+        v.pushJump();
+        v.scrollTo(v.p.tx, l.lay.resolve(.{ .page = m.page, .offset_pt = m.offset }), true);
+    }
+
+    fn deleteBookmark(v: *Viewer, name: []const u8) void {
+        const l = v.doc() orelse return v.toast("No document", .{});
+        const i = v.findBookmark(l, name) orelse return;
+        bmarks.remove(&l.buf.bookmarks, v.gpa, i);
+        v.saveStore(l.buf);
+        v.toast("Bookmark {s} deleted", .{name});
+    }
+
+    fn openBookmarks(v: *Viewer) void {
+        const l = v.doc() orelse return v.toast("No document", .{});
+        const items = l.buf.bookmarks.items;
+        if (items.len == 0) return v.toast("No bookmarks \u{2014} :bmark NAME or ma adds one", .{});
+        const cur = v.currentPage();
+        v.bmark_sel = 0;
+        for (items, 0..) |m, i| {
+            if (m.page <= cur) v.bmark_sel = i;
+        }
+        v.bmark_top = v.bmark_sel -| 6;
+        v.mode = .bookmarks;
+    }
+
+    fn bookmarksKey(v: *Viewer, key: input.Key) void {
+        const l = v.doc() orelse return;
+        const n = l.buf.bookmarks.items.len;
+        if (n == 0) {
+            v.mode = .normal;
+            return;
+        }
+        const sel = @min(v.bmark_sel, n - 1);
+        var next: usize = sel;
+        if (key.special) |s| switch (s) {
+            .escape => v.mode = .normal,
+            .enter, .right => return v.followBookmark(l, sel),
+            .up => next = sel -| 1,
+            .down => next = sel + 1,
+            .page_up => next = sel -| 10,
+            .page_down => next = sel + 10,
+            .home => next = 0,
+            .end => next = n - 1,
+            else => {},
+        } else if (key.ctrl) switch (key.char) {
+            'd', 'f' => next = sel + 10,
+            'u', 'b' => next = sel -| 10,
+            else => {},
+        } else switch (key.char) {
+            'j' => next = sel + 1,
+            'k' => next = sel -| 1,
+            'g' => next = 0,
+            'G' => next = n - 1,
+            'l', 'o', ' ' => return v.followBookmark(l, sel),
+            'd' => {
+                bmarks.remove(&l.buf.bookmarks, v.gpa, sel);
+                v.saveStore(l.buf);
+                if (n == 1) v.mode = .normal else v.bmark_sel = @min(sel, n - 2);
+                return;
+            },
+            'q', 'B' => v.mode = .normal,
+            else => {},
+        }
+        v.bmark_sel = @min(next, n - 1);
+    }
+
+    fn followBookmark(v: *Viewer, l: *Loaded, i: usize) void {
+        v.mode = .normal;
+        v.jumpToBookmark(l, i);
     }
 
     // ── link hints ──────────────────────────────────────────────────────
@@ -3235,12 +3382,16 @@ pub const Viewer = struct {
             defer c.cairo_destroy(cr);
             v.drawEmpty(cr, p.w, p.h);
         }
-        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .thumbs);
+        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks or v.mode == .thumbs);
         if (focused) switch (v.mode) {
-            .outline, .annots => {
+            .outline, .annots, .bookmarks => {
                 const cr = cairoNode(s, 0, 0, p.w, p.h);
                 defer c.cairo_destroy(cr);
-                if (v.mode == .outline) v.drawOutline(cr, p.w, p.h) else v.drawAnnots(cr, p.w, p.h);
+                switch (v.mode) {
+                    .outline => v.drawOutline(cr, p.w, p.h),
+                    .annots => v.drawAnnots(cr, p.w, p.h),
+                    else => v.drawBookmarks(cr, p.w, p.h),
+                }
             },
             .thumbs => v.snapGrid(s, p.w, p.h),
             else => {},
@@ -3828,7 +3979,7 @@ pub const Viewer = struct {
     }
 
     fn drawScrollbar(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64, vh: f64) void {
-        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots))) return;
+        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks))) return;
         const track = vh - 12;
         const th = @max(32, track * vh / l.lay.total_h);
         const frac = v.p.sy / v.maxScroll()[1];
@@ -4077,6 +4228,55 @@ pub const Viewer = struct {
         }
     }
 
+    fn drawBookmarks(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
+        const l = v.doc() orelse return;
+        const items = l.buf.bookmarks.items;
+        c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+        c.cairo_paint(cr);
+
+        const pw = sidePanelWidth(w, 0.42, 460);
+        setColor(cr, theme.panel, 1);
+        c.cairo_rectangle(cr, 0, 0, pw, h);
+        c.cairo_fill(cr);
+        setColor(cr, theme.border, 1);
+        c.cairo_rectangle(cr, pw - 1, 0, 1, h);
+        c.cairo_fill(cr);
+
+        _ = drawText(cr, "Bookmarks", v.f_title, 22, 30, theme.fg, 1, null);
+        var cbuf: [32]u8 = undefined;
+        const count = std.fmt.bufPrint(&cbuf, "{d}", .{items.len}) catch "";
+        _ = drawText(cr, count, v.f_mono, pw - 22 - measure(cr, count, v.f_mono), 30, theme.muted, 1, null);
+
+        const row_h: f64 = 30;
+        const y0: f64 = 56;
+        const rows: usize = @intFromFloat(@max(1, @floor((h - y0 - 8) / row_h)));
+        if (v.bmark_sel < v.bmark_top) v.bmark_top = v.bmark_sel;
+        if (v.bmark_sel >= v.bmark_top + rows) v.bmark_top = v.bmark_sel + 1 - rows;
+
+        var i = v.bmark_top;
+        var ry = y0;
+        while (i < items.len and i < v.bmark_top + rows) : ({
+            i += 1;
+            ry += row_h;
+        }) {
+            const m = items[i];
+            const selected = i == v.bmark_sel;
+            if (selected) {
+                roundRect(cr, 10, ry + 2, pw - 20, row_h - 4, 7);
+                setColor(cr, theme.panel_hi, 1);
+                c.cairo_fill(cr);
+                roundRect(cr, 10, ry + 8, 3, row_h - 16, 1.5);
+                setColor(cr, theme.accent, 1);
+                c.cairo_fill(cr);
+            }
+            var pbuf: [16]u8 = undefined;
+            const page_txt = std.fmt.bufPrint(&pbuf, "{d}", .{m.page + 1}) catch "";
+            const pwid = measure(cr, page_txt, v.f_mono);
+            _ = drawText(cr, m.name, v.f_ui, 22, ry + row_h / 2, theme.fg, if (selected) 1 else 0.8, pw - pwid - 62);
+            _ = drawText(cr, page_txt, v.f_mono, pw - 22 - pwid, ry + row_h / 2, if (selected) theme.accent else theme.muted, 1, null);
+        }
+    }
+
     const help_rows = [_][2][]const u8{
         .{ "j  k", "scroll down / up" },
         .{ "h  l", "scroll left / right" },
@@ -4087,6 +4287,8 @@ pub const Viewer = struct {
         .{ "n G", "go to page n" },
         .{ "^o  \u{232b}", "jump back" },
         .{ "Tab", "table of contents" },
+        .{ "B", "bookmarks: d delete" },
+        .{ "ma  'a  ''", "set / go to mark a / go back" },
         .{ "t  T", "page grid / thumbnail strip" },
         .{ "f  p", "follow / preview a link by hint" },
         .{ "v", "select text (or drag)" },
@@ -4261,11 +4463,12 @@ pub const Viewer = struct {
                 rx -= drawRight(cr, std.fmt.bufPrint(&cbuf, "{d}", .{v.thumb_count}) catch "", v.f_mono, rx, mid, theme.accent) + 18;
             }
         };
-        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .move or v.mode == .draw) {
+        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .bookmarks or v.mode == .move or v.mode == .draw) {
             const tip: []const u8 = switch (v.mode) {
                 .outline => "j k move   \u{21b5} open   esc close",
                 .visual => "; word   [n]m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
                 .annots => "j k select   \u{21b5} go   e edit   m move   1-9 color   d delete   esc back",
+                .bookmarks => "j k move   \u{21b5} go   d delete   esc close",
                 .move => "h j k l nudge   H J K L faster   \u{21b5} done   esc cancel",
                 .draw => "p l a r e x tool   c color   + - width   f fill   u undo   esc",
                 else => "type a label   esc cancel",

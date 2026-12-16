@@ -27,6 +27,9 @@ zig build test                    # unit tests (these do not need GTK)
 | `gg` `G`, `nG` | first / last page, page n |
 | `^o` or Backspace | jump back |
 | `Tab` | outline (j/k to move, Enter to jump, Esc to close) |
+| `B` | bookmark list (j/k to move, Enter to jump, `d` to delete, Esc to close) |
+| `ma` `'a` | set mark `a` at the current position / jump to it (any letter `a`-`z`) |
+| `''` | jump to the position before the last jump; press again to return |
 | `t` | page grid: thumbnails of all pages |
 | `T` | thumbnail strip on the left side |
 | `f` | follow a link by its hint label |
@@ -114,6 +117,22 @@ A split without a path shows the same document at the same position.
 The mouse also works: click a pane to focus it, click a tab to select it, and scroll
 the pane under the pointer.
 
+## Bookmarks
+
+A bookmark is a named position in a document: the page and how far the view is scrolled into it.
+
+- `:bmark NAME` puts a bookmark at the current position. The name can contain spaces. If the
+  name exists, the bookmark moves.
+- `:bjump NAME` jumps to a bookmark and `:bdelete NAME` removes it. Tab completes the name.
+- After a jump, `^o` or `''` goes back. `''` also remembers where you were, so a second `''`
+  returns to the bookmark.
+- `B` or `:bmarks` lists the bookmarks in page order.
+- A mark is a bookmark with a one-letter name: `ma` is `:bmark a` and `'a` is `:bjump a`.
+
+Bookmarks are saved at once in the same store file as the annotations (see [Saving](#saving)).
+They are never written into the PDF. `:w` keeps them for the saved file; `:w <path>` does not
+copy them to the new file.
+
 ## Annotations
 
 In visual mode, move the cursor with `h` `j` `k` `l` `w` `b` `e` `0` `$` `gg` `G` (counts work).
@@ -200,10 +219,10 @@ PDF until you run `:w`.
   deletion of it, updates the store at once. You can quit at any time without losing them.
 - A hollow ring after the file name in the status bar means the document has annotations in the
   store that are not yet in the PDF.
-- `:w` writes all annotations into the PDF and then removes the store entry, since the annotations
+- `:w` writes all annotations into the PDF and then removes them from the store, since the annotations
   are now part of the file. `:w <path>` writes a copy and keeps the store entry.
 - If the PDF's contents change (for example, another program saves it), its hash changes and the
-  stored annotations no longer load for it.
+  stored annotations and bookmarks no longer load for it.
 
 Annotations that were already in the PDF are not stored. Editing, moving or deleting them changes
 the PDF itself, so it needs `:w`. A filled dot after the file name (and in the tab) means there
@@ -282,6 +301,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
 `zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
+`bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
 `jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
@@ -298,7 +318,8 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:42`, `:page 42` | go to page 42 |
 | `:open <path>`, `:open! <path>` | open in the current pane |
 | `:zoom 150`, `:zoom width`, `:fit page` | zoom |
-| `:dark`, `:toc`, `:fs`, `:annots`, `:help` | toggles and panels |
+| `:dark`, `:toc`, `:fs`, `:annots`, `:bmarks`, `:help` | toggles and panels |
+| `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
 | `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane) |
 | `:q`, `:q!` | close the pane; quits after the last one |
@@ -326,7 +347,8 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/thumbs.zig` | thumbnail grid geometry and keyboard movement |
 | `src/thumbnailer.zig` | `--thumbnail` mode for file managers |
 | `src/ink.zig` | drawing geometry: stroke smoothing, pressure widths, arrows, hit tests |
-| `src/store.zig` | annotation store: JSON format, content hash, file paths |
+| `src/store.zig` | annotation and bookmark store: JSON format, content hash, file paths |
+| `src/bookmarks.zig` | bookmark list: set, find, remove, sorted by position |
 | `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |
 | `src/theme.zig` | colors, fonts, CSS |

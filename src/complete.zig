@@ -7,14 +7,17 @@ const config = @import("config.zig");
 
 /// Canonical command names; aliases still run when typed.
 pub const commands = [_][]const u8{
-    "annots", "close",    "edit",     "fit",     "fullscreen", "help",    "map",     "only",
-    "open",   "outline",  "page",     "qall",    "quit",       "recolor", "reload",  "set",
-    "split",  "tabclose", "tabfirst", "tablast", "tabnew",     "tabnext", "tabonly", "tabprevious",
-    "unmap",  "vsplit",   "wq",       "write",   "zoom",
+    "annots",     "bdelete", "bjump",   "bmark",       "bmarks", "close",    "edit",     "fit",
+    "fullscreen", "help",    "map",     "only",        "open",   "outline",  "page",     "qall",
+    "quit",       "recolor", "reload",  "set",         "split",  "tabclose", "tabfirst", "tablast",
+    "tabnew",     "tabnext", "tabonly", "tabprevious", "unmap",  "vsplit",   "wq",       "write",
+    "zoom",
 };
 
 /// Commands whose argument is a file name.
 const path_commands = [_][]const u8{ "o", "open", "e", "edit", "tabnew", "tabe", "tabedit", "sp", "split", "vs", "vsp", "vsplit", "w", "write", "save" };
+/// Commands whose argument is the name of a bookmark.
+const bookmark_commands = [_][]const u8{ "bjump", "bdelete", "bdel" };
 const set_commands = [_][]const u8{ "set", "se" };
 const map_commands = [_][]const u8{ "map", "nmap", "noremap", "nnoremap" };
 
@@ -84,6 +87,8 @@ pub const Source = union(enum) {
     list: []const []const u8,
     /// A file name; the caller lists the directory.
     path,
+    /// A bookmark name; the caller lists the document's bookmarks.
+    bookmark,
     /// A font family; the caller lists the installed ones (only monospace
     /// families when `mono`).
     font: struct { mono: bool },
@@ -105,10 +110,12 @@ pub fn context(line: []const u8) Context {
     var cmd = body[0..sp];
     if (cmd.len > 1 and cmd[cmd.len - 1] == '!') cmd = cmd[0 .. cmd.len - 1];
 
-    // A file name may hold blanks: it is everything after the command.
-    if (eq(cmd, &path_commands)) {
+    // A file name or a bookmark name may hold blanks: it is everything after
+    // the command.
+    const whole: ?Source = if (eq(cmd, &path_commands)) .path else if (eq(cmd, &bookmark_commands)) .bookmark else null;
+    if (whole) |source| {
         const start = lead + sp + (body[sp..].len - std.mem.trimStart(u8, body[sp..], " \t").len);
-        return .{ .start = start, .word = line[start..], .source = .path };
+        return .{ .start = start, .word = line[start..], .source = source };
     }
 
     // A font family may hold blanks too: it is everything after the option.
@@ -214,6 +221,15 @@ test "file names keep blanks" {
     try t.expectEqualStrings("~/My Docs/a", ctx.word);
     try t.expectEqual(@as(usize, 6), ctx.start);
     try t.expect(context("tabnew ").source == .path);
+}
+
+test "bookmark names keep blanks" {
+    const ctx = context("bjump chapter t");
+    try t.expect(ctx.source == .bookmark);
+    try t.expectEqualStrings("chapter t", ctx.word);
+    try t.expectEqual(@as(usize, 6), ctx.start);
+    try t.expect(context("bdelete ").source == .bookmark);
+    try t.expect(context("bmark ").source == .none);
 }
 
 test "filter and common prefix" {
