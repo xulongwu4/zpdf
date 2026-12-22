@@ -25,7 +25,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `^d` `^u`, `space` `^b` | half screen, full screen down/up |
 | `J` `K` | next / previous page |
 | `gg` `G`, `nG` | first / last page, page n |
-| `^o` or Backspace | jump back |
+| `^o` or Backspace, `^i` | jump back / forward |
 | `Tab` | outline (j/k to move, Enter to jump, Esc to close) |
 | `B` | bookmark list (j/k to move, Enter to jump, `d` to delete, Esc to close) |
 | `ma` `'a` | set mark `a` at the current position / jump to it (any letter `a`-`z`) |
@@ -124,8 +124,8 @@ A bookmark is a named position in a document: the page and how far the view is s
 - `:bmark NAME` puts a bookmark at the current position. The name can contain spaces. If the
   name exists, the bookmark moves.
 - `:bjump NAME` jumps to a bookmark and `:bdelete NAME` removes it. Tab completes the name.
-- After a jump, `^o` or `''` goes back. `''` also remembers where you were, so a second `''`
-  returns to the bookmark.
+- After a jump, `^o` goes back and `^i` goes forward again, until a new jump. `''` also goes
+  back; a second `''` returns to the bookmark.
 - `B` or `:bmarks` lists the bookmarks in page order.
 - A mark is a bookmark with a one-letter name: `ma` is `:bmark a` and `'a` is `:bjump a`.
 
@@ -303,7 +303,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
 `bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
-`jump-back`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
+`jump-back`, `jump-forward`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
 `close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
 `pane-to-tab`, and `nop` (do nothing). `unmap <key>` disables a key, like `map <key> nop`. Counts work

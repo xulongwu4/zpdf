@@ -13,6 +13,7 @@ const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const bmarks = @import("bookmarks.zig");
+const Jumps = @import("jumps.zig").Jumps;
 const thumbs = @import("thumbs.zig");
 const completion = @import("complete.zig");
 const Document = docmod.Document;
@@ -249,8 +250,7 @@ const Pane = struct {
     pending_anchor: ?L.Anchor = null,
     matches: std.ArrayList(docmod.Match) = .empty,
     match_idx: ?usize = null,
-    jumps: [64]L.Anchor = undefined,
-    jumps_len: usize = 0,
+    jumps: Jumps = .{},
     hover: ?AnnotRef = null,
     /// Canvas rectangle from the last tab layout.
     x: f64 = 0,
@@ -789,7 +789,7 @@ pub const Viewer = struct {
         p.sy = 0;
         p.tx = 0;
         p.ty = 0;
-        p.jumps_len = 0;
+        p.jumps = .{};
         p.matches.clearRetainingCapacity();
         p.match_idx = null;
         p.hover = null;
@@ -1330,30 +1330,30 @@ pub const Viewer = struct {
 
     fn pushJumpAt(v: *Viewer, y: f64) void {
         const l = v.doc() orelse return;
-        if (v.p.jumps_len == v.p.jumps.len) {
-            std.mem.copyForwards(L.Anchor, v.p.jumps[0 .. v.p.jumps.len - 1], v.p.jumps[1..]);
-            v.p.jumps_len -= 1;
-        }
-        v.p.jumps[v.p.jumps_len] = l.lay.anchor(y);
-        v.p.jumps_len += 1;
+        v.p.jumps.push(l.lay.anchor(y));
     }
 
     /// `''`: goes to the position before the last jump and puts this one in
     /// its place, so that a second `''` returns.
     fn jumpSwap(v: *Viewer) void {
         const l = v.doc() orelse return;
-        if (v.p.jumps_len == 0) return v.toast("Jump list is empty", .{});
-        const last = &v.p.jumps[v.p.jumps_len - 1];
-        const y = l.lay.resolve(last.*);
-        last.* = l.lay.anchor(v.p.ty);
-        v.scrollTo(v.p.tx, y, true);
+        v.jumpTo(l, v.p.jumps.swap(l.lay.anchor(v.p.ty)), "No earlier position");
     }
 
     fn jumpBack(v: *Viewer) void {
         const l = v.doc() orelse return;
-        if (v.p.jumps_len == 0) return v.toast("Jump list is empty", .{});
-        v.p.jumps_len -= 1;
-        v.scrollTo(v.p.tx, l.lay.resolve(v.p.jumps[v.p.jumps_len]), true);
+        v.jumpTo(l, v.p.jumps.back(l.lay.anchor(v.p.ty)), "No earlier position");
+    }
+
+    fn jumpForward(v: *Viewer) void {
+        const l = v.doc() orelse return;
+        v.jumpTo(l, v.p.jumps.forward(l.lay.anchor(v.p.ty)), "No later position");
+    }
+
+    /// Shows a position from the jump list, or says why there is none.
+    fn jumpTo(v: *Viewer, l: *Loaded, to: ?L.Anchor, comptime none: []const u8) void {
+        const a = to orelse return v.toast("{s}", .{if (v.p.jumps.len == 0) "Jump list is empty" else none});
+        v.scrollTo(v.p.tx, l.lay.resolve(a), true);
     }
 
     fn setZoom(v: *Viewer, pct: f64) void {
@@ -1691,6 +1691,7 @@ pub const Viewer = struct {
             .thumb_strip => v.toggleStrip(),
             .draw => v.enterDraw(),
             .jump_back => v.jumpBack(),
+            .jump_forward => v.jumpForward(),
             .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) v.reload(),
             .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
             .quit => v.closePane(false, "q again"),
@@ -4285,7 +4286,7 @@ pub const Viewer = struct {
         .{ "J  K", "next / previous page" },
         .{ "gg  G", "first / last page" },
         .{ "n G", "go to page n" },
-        .{ "^o  \u{232b}", "jump back" },
+        .{ "^o  \u{232b}  ^i", "jump back / forward" },
         .{ "Tab", "table of contents" },
         .{ "B", "bookmarks: d delete" },
         .{ "ma  'a  ''", "set / go to mark a / go back" },

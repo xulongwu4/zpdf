@@ -63,6 +63,7 @@ pub const Action = enum {
     thumb_strip,
     draw,
     jump_back,
+    jump_forward,
     reload,
     open,
     quit,
@@ -177,6 +178,7 @@ pub const Parser = struct {
             'b' => .screen_up,
             'r' => .recolor,
             'o' => .jump_back,
+            'i' => .jump_forward,
             '+', '=' => .zoom_in,
             '-' => .zoom_out,
             '0' => .zoom_reset,
@@ -403,6 +405,9 @@ test "simple keys" {
     var p: Parser = .{};
     try t.expectEqual(Action.scroll_down, p.feed(.ch('j')).action);
     try t.expectEqual(Action.half_down, p.feed(.ctl('d')).action);
+    try t.expectEqual(Action.jump_back, p.feed(.ctl('o')).action);
+    try t.expectEqual(Action.jump_forward, p.feed(.ctl('i')).action);
+    try t.expectEqual(Action.outline, p.feed(.sp(.tab)).action);
     try t.expectEqual(Action.cancel, p.feed(.sp(.escape)).action);
     try t.expectEqual(Action.none, p.feed(.ch('0')).action);
     try t.expectEqual(Action.hints, p.feed(.ch('f')).action);
