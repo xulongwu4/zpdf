@@ -5,6 +5,7 @@ const std = @import("std");
 const c = @import("c");
 const layout = @import("layout.zig");
 const text_mod = @import("text.zig");
+const columns = @import("columns.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const inkgeo = @import("ink.zig");
@@ -87,6 +88,8 @@ pub const Annot = struct {
     contents: [:0]u8,
     /// Page text under a markup annotation; empty for other kinds.
     text: [:0]u8,
+    /// The char of the page's text, in reading order, where it starts.
+    at: usize,
     color: ?[3]u8,
     /// Font, size and color of a free-text annotation.
     style: ?TextStyle = null,
@@ -686,6 +689,8 @@ pub const Document = struct {
         const list = c.poppler_page_get_annot_mapping(self.pages[i]);
         defer c.poppler_page_free_annot_mapping(list);
         const start = out.items.len;
+        var page_text: ?text_mod.PageText = null;
+        defer if (page_text) |*pt| pt.deinit(self.gpa);
         var it = list;
         while (it != null) : (it = it.*.next) {
             const m: *c.PopplerAnnotMapping = @ptrCast(@alignCast(it.*.data));
@@ -695,7 +700,20 @@ pub const Document = struct {
             defer c.g_free(raw);
             const contents = try dupeTrimmed(self.gpa, raw);
             errdefer self.gpa.free(contents);
-            const text = if (kind.isMarkup()) try self.markupText(i, obj) else try self.gpa.dupeSentinel(u8, "", 0);
+            if (page_text == null) {
+                var pt = try self.pageText(i);
+                defer pt.deinit(self.gpa);
+                page_text = try columns.readingOrder(self.gpa, pt);
+            }
+            const rect = self.flip(i, m.area);
+            const marked: []layout.Rect = if (kind.isMarkup()) try self.quadRects(i, obj) else &.{};
+            defer if (kind != .highlight and marked.len > 0) self.gpa.free(marked);
+            errdefer if (kind == .highlight and marked.len > 0) self.gpa.free(marked);
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(self.gpa);
+            const at = try page_text.?.coveredText(self.gpa, marked, &buf) orelse
+                page_text.?.nearest(rect.x + rect.w / 2, rect.y) orelse 0;
+            const text = try self.gpa.dupeSentinel(u8, buf.items, 0);
             errdefer self.gpa.free(text);
             var color: ?[3]u8 = null;
             if (c.poppler_annot_get_color(obj)) |pc| {
@@ -704,24 +722,24 @@ pub const Document = struct {
             }
             const style: ?TextStyle = if (kind == .free_text) freeTextStyle(obj) else null;
             if (style) |st| color = st.color;
-            const quads: []layout.Rect = if (kind == .highlight) try self.quadRects(i, obj) else &.{};
-            errdefer if (quads.len > 0) self.gpa.free(quads);
             try out.append(self.gpa, .{
                 .page = i,
-                .rect = self.flip(i, m.area),
+                .rect = rect,
                 .kind = kind,
                 .obj = @ptrCast(c.g_object_ref(obj)),
                 .contents = contents,
                 .text = text,
+                .at = at,
                 .color = color,
                 .style = style,
-                .quads = quads,
+                .quads = if (kind == .highlight) marked else &.{},
                 .opacity = if (kind.isMarkup()) std.math.clamp(c.poppler_annot_markup_get_opacity(@ptrCast(obj)), 0, 1) else 1,
                 .hidden = c.poppler_annot_get_flags(obj) & c.POPPLER_ANNOT_FLAG_HIDDEN != 0,
             });
         }
         const S = struct {
             fn lessThan(_: void, a: Annot, b: Annot) bool {
+                if (a.at != b.at) return a.at < b.at;
                 if (@abs(a.rect.y - b.rect.y) > 2) return a.rect.y < b.rect.y;
                 return a.rect.x < b.rect.x;
             }
@@ -759,75 +777,6 @@ pub const Document = struct {
             r.* = .{ .x = x1, .y = y1, .w = x2 - x1, .h = y2 - y1 };
         }
         return out;
-    }
-
-    /// `markupText` for DjVu pages: the glyphs whose centers lie in each
-    /// quadrilateral.
-    fn djvuMarkupText(self: *Document, i: usize, obj: *c.PopplerAnnot) ![:0]u8 {
-        const rects = try self.quadRects(i, obj);
-        defer if (rects.len > 0) self.gpa.free(rects);
-        var pt = try self.pageText(i);
-        defer pt.deinit(self.gpa);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        var piece: std.ArrayList(u8) = .empty;
-        defer piece.deinit(self.gpa);
-        for (rects) |r| {
-            piece.clearRetainingCapacity();
-            for (pt.chars) |ch| {
-                const cx = ch.rect.x + ch.rect.w / 2;
-                const cy = ch.rect.y + ch.rect.h / 2;
-                if (cx < r.x or cx > r.x + r.w or cy < r.y or cy > r.y + r.h) continue;
-                var enc: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(if (ch.cp == '\n') ' ' else ch.cp, &enc) catch continue;
-                try piece.appendSlice(self.gpa, enc[0..len]);
-            }
-            const s = std.mem.trim(u8, piece.items, " ");
-            if (s.len == 0) continue;
-            if (buf.items.len > 0) try buf.append(self.gpa, ' ');
-            try buf.appendSlice(self.gpa, s);
-        }
-        return self.gpa.dupeSentinel(u8, buf.items, 0);
-    }
-
-    /// Text covered by the quadrilaterals of a text-markup annotation.
-    fn markupText(self: *Document, i: usize, obj: *c.PopplerAnnot) ![:0]u8 {
-        if (self.djvu != null) return self.djvuMarkupText(i, obj);
-        const h = self.sizes[i].h;
-        const quads = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(obj));
-        defer if (quads != null) {
-            _ = c.g_array_free(quads, 1);
-        };
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        if (quads != null) {
-            const q: [*]c.PopplerQuadrilateral = @ptrCast(@alignCast(quads.*.data));
-            for (q[0..quads.*.len]) |quad| {
-                const xs = [_]f64{ quad.p1.x, quad.p2.x, quad.p3.x, quad.p4.x };
-                const ys = [_]f64{ quad.p1.y, quad.p2.y, quad.p3.y, quad.p4.y };
-                var area: c.PopplerRectangle = .{
-                    .x1 = @min(@min(xs[0], xs[1]), @min(xs[2], xs[3])),
-                    .x2 = @max(@max(xs[0], xs[1]), @max(xs[2], xs[3])),
-                    .y1 = h - @max(@max(ys[0], ys[1]), @max(ys[2], ys[3])),
-                    .y2 = h - @min(@min(ys[0], ys[1]), @min(ys[2], ys[3])),
-                };
-                // Shrink vertically so neighbouring lines are not picked up.
-                const inset = (area.y2 - area.y1) * 0.25;
-                area.y1 += inset;
-                area.y2 -= inset;
-                const t = c.poppler_page_get_text_for_area(self.pages[i], &area);
-                defer c.g_free(t);
-                if (t == null) continue;
-                const s = std.mem.trim(u8, std.mem.span(t), " \t\r\n");
-                if (s.len == 0) continue;
-                if (buf.items.len > 0) try buf.append(self.gpa, ' ');
-                try buf.appendSlice(self.gpa, s);
-            }
-        }
-        for (buf.items) |*ch| if (ch.* == '\n' or ch.* == '\r') {
-            ch.* = ' ';
-        };
-        return self.gpa.dupeSentinel(u8, buf.items, 0);
     }
 
     /// Glyph boxes of page `i` (top-left points).

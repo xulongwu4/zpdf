@@ -368,6 +368,31 @@ pub const PageText = struct {
         }
     }
 
+    /// Appends the text whose glyph centers lie in any of `rects`, with one
+    /// space for each gap, and returns its first char.
+    pub fn coveredText(self: PageText, gpa: std.mem.Allocator, rects: []const Rect, out: *std.ArrayList(u8)) !?usize {
+        var first: ?usize = null;
+        var gap = false;
+        for (self.chars, 0..) |ch, i| {
+            const x = ch.rect.x + ch.rect.w / 2;
+            const y = ch.rect.y + ch.rect.h / 2;
+            const covered = self.word(i) and for (rects) |r| {
+                if (x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h) break true;
+            } else false;
+            if (!covered) {
+                gap = true;
+                continue;
+            }
+            var enc: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(ch.cp, &enc) catch continue;
+            if (gap and first != null) try out.append(gpa, ' ');
+            try out.appendSlice(gpa, enc[0..len]);
+            gap = false;
+            if (first == null) first = i;
+        }
+        return first;
+    }
+
     /// Number of non-space chars in a..b (inclusive).
     pub fn countWordChars(self: PageText, a: usize, b: usize) usize {
         var n: usize = 0;
@@ -652,4 +677,31 @@ test "selection rects of tall glyphs do not overlap" {
     try p.selectionRects(t.allocator, 3, 4, &rects);
     try t.expectEqual(@as(f64, 11), rects.items[0].y);
     try t.expectEqual(@as(f64, 21), rects.items[0].y + rects.items[0].h);
+}
+
+test "covered text takes each char once, in page order" {
+    // Two rows 10 pt apart; the H is so tall that its box reaches the first row.
+    const s = "ab cd\nH ef";
+    const chars = try t.allocator.alloc(Char, s.len);
+    for (s, chars, 0..) |ch, *out, i| {
+        const row: f64 = if (i < 6) 0 else 10;
+        const col: f64 = @floatFromInt(if (i < 6) i else i - 6);
+        out.* = .{ .cp = ch, .rect = .{ .x = col * 10, .y = row, .w = 10, .h = 10 } };
+    }
+    chars[6].rect.y = 4;
+    chars[6].rect.h = 18;
+    var p = try PageText.init(t.allocator, chars);
+    defer p.deinit(t.allocator);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    // The rectangles overlap and are not in page order.
+    const both = [_]Rect{ .{ .x = 0, .y = 8, .w = 40, .h = 12 }, .{ .x = 30, .y = 0, .w = 20, .h = 16 } };
+    try t.expectEqual(@as(?usize, 3), try p.coveredText(t.allocator, &both, &out));
+    try t.expectEqualStrings("cd H ef", out.items);
+    out.clearRetainingCapacity();
+    try t.expectEqual(@as(?usize, 0), try p.coveredText(t.allocator, &.{.{ .x = 0, .y = 0, .w = 50, .h = 10 }}, &out));
+    try t.expectEqualStrings("ab cd", out.items);
+    out.clearRetainingCapacity();
+    try t.expectEqual(@as(?usize, null), try p.coveredText(t.allocator, &.{.{ .x = 0, .y = 50, .w = 50, .h = 10 }}, &out));
+    try t.expectEqualStrings("", out.items);
 }

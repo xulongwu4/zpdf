@@ -252,7 +252,7 @@ page. For `paper.pdf` the file is `paper-notes.md` in the same folder; `:export 
 another name. `:export!` replaces an existing file.
 
 Annotations that were already in the PDF are included. Those without text, such as drawings, are
-left out. On a page with two columns, notes are ordered from top to bottom across both columns.
+left out. On a page with several columns, the notes of one column come before those of the next.
 
 ## Configuration
 
