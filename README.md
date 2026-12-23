@@ -65,6 +65,13 @@ position unchanged. Enter follows the original link. Move away from both
 the link and the popup to dismiss a hover preview. External links show the
 URL without opening it.
 
+Many papers have no links. zpdf then finds references in the text, such as
+`[12]`, `Fig. 3`, `Table IV` or `Eq. (5)`, and the entry, caption or equation
+they refer to. They work like links: point at one to preview it, click it, or
+use `f` and `p`. Where the PDF has its own link, that one is used. References
+by author and year, superscript numbers and an equation number without `Eq.`
+are not found, and neither is anything in a scan without text.
+
 ### Column zoom
 
 `c` fits the column you are reading to the width of the pane. `space` then goes down that column and on to
@@ -250,7 +257,8 @@ window warn once; repeat the command or add `!` to discard.
 
 DjVu files open like PDFs: pages, text selection, search, outline, thumbnails and all annotation
 kinds work. zpdf cannot write annotations into a DjVu file, so they stay in the store and `:w`
-reports an error. Links inside DjVu pages are not supported.
+reports an error. Links inside DjVu pages are not supported, but
+references in their text work.
 
 ### Exporting notes
 
@@ -382,5 +390,6 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/bookmarks.zig` | bookmark list: set, find, remove, sorted by position |
 | `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |
+| `src/refs.zig` | references in the text and their places |
 | `src/theme.zig` | colors, fonts, CSS |
 | `src/c.h` | C headers translated with `addTranslateC` |

@@ -11,6 +11,7 @@ const inkgeo = @import("ink.zig");
 const recolor = @import("recolor.zig");
 const pagetext = @import("text.zig");
 const columns = @import("columns.zig");
+const refs = @import("refs.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const notes = @import("notes.zig");
@@ -53,6 +54,13 @@ const Tool = enum {
 /// A drawing made this session, for undo: its buffer, page and poppler-core
 /// annotation (see `Document.annotCore`).
 const Stroke = struct { buf: *Buffer, page: usize, core: ?*anyopaque };
+const places_busy = "Still looking for the references";
+
+fn overlaps(a: L.Rect, b: L.Rect) bool {
+    // Boxes of neighboring lines can overlap a little.
+    return a.x < b.x + b.w and b.x < a.x + a.w and a.y + 0.3 * a.h < b.y + b.h and b.y < a.y + 0.7 * a.h;
+}
+
 const ZoomMode = enum { fit_width, fit_page, fit_column, custom };
 
 /// A part of a page that column zoom shows, from columns.stops.
@@ -163,6 +171,9 @@ const Buffer = struct {
     doc: Document,
     /// Loaded on demand per page.
     texts: []?pagetext.PageText,
+    /// Where the figures, references etc. are. Read when first needed.
+    places: refs.Index = .{},
+    places_wanted: bool = false,
     annots: []?std.ArrayList(docmod.Annot),
     /// Changes to annotations that came from the PDF itself since the last
     /// `:w`. They are not in the store, so closing loses them.
@@ -259,6 +270,7 @@ const Buffer = struct {
         gpa.free(self.thumbs);
         for (self.texts) |*t| if (t.*) |*x| x.deinit(gpa);
         gpa.free(self.texts);
+        self.places.deinit(gpa);
         for (self.annots) |*a| if (a.*) |*list| {
             for (list.items) |x| x.deinit(gpa);
             list.deinit(gpa);
@@ -1641,7 +1653,7 @@ pub const Viewer = struct {
     }
 
     fn scheduleRender(v: *Viewer) void {
-        if (v.idle_id == 0) v.idle_id = c.g_idle_add(&onIdle, v);
+        v.wakeIdle();
     }
 
     /// Renders one stale page near the viewport. Returns false when idle.
@@ -2582,7 +2594,11 @@ pub const Viewer = struct {
         v.hint_preview = preview;
         const first = l.lay.pageAt(v.p.sy);
         const last = l.lay.pageAt(v.p.sy + v.p.vh);
-        for (first..last + 1) |i| l.buf.doc.links(i, &v.links) catch {};
+        var all_read = true;
+        for (first..last + 1) |i| {
+            l.buf.doc.links(i, &v.links) catch {};
+            if (!v.textLinks(l, i, 300, &v.links)) all_read = false;
+        }
         // Keep only links that are on screen.
         var keep: usize = 0;
         for (v.links.items) |lk| {
@@ -2595,10 +2611,95 @@ pub const Viewer = struct {
             }
         }
         v.links.shrinkRetainingCapacity(keep);
-        if (keep == 0) return v.toast("No links on screen", .{});
+        if (!all_read) v.toast(places_busy, .{});
+        if (keep == 0) return if (all_read) v.toast("No links on screen", .{});
         v.hint_len = hints.labelLen(keep);
         v.hint_typed = 0;
         v.mode = .hints;
+    }
+
+    /// Appends links for the references in the text of page `i` that the
+    /// document has no link for. Returns false when it takes longer than `ms`
+    /// to find where they go; the rest is then read when idle.
+    fn textLinks(v: *Viewer, l: *Loaded, i: usize, ms: i64, out: *std.ArrayList(docmod.Link)) bool {
+        const pt = v.pageText(l, i) orelse return true;
+        var found: std.ArrayList(refs.Ref) = .empty;
+        defer found.deinit(v.gpa);
+        refs.find(v.gpa, pt.*, &found) catch return true;
+        if (found.items.len == 0) return true;
+        var real: std.ArrayList(docmod.Link) = .empty;
+        defer {
+            for (real.items) |lk| lk.target.deinit(v.gpa);
+            real.deinit(v.gpa);
+        }
+        l.buf.doc.links(i, &real) catch {};
+        for (found.items) |ref| {
+            const linked = for (real.items) |lk| {
+                if (overlaps(lk.rect, ref.rect)) break true;
+            } else false;
+            if (linked) continue;
+            if (!v.readPlaces(l, ms)) return false;
+            const p = l.buf.places.lookup(ref, i) orelse continue;
+            // A caption is not a reference to itself.
+            if (p.page == i and overlaps(p.rect, ref.rect)) continue;
+            out.append(v.gpa, .{ .page = i, .rect = ref.rect, .target = .{ .page = .{
+                .index = p.page,
+                .top = p.rect.y,
+                .left = p.left,
+                .above = p.kind == .figure,
+            } } }) catch return true;
+        }
+        return true;
+    }
+
+    /// The link at a point of a page, else the reference in its text there.
+    /// Null as an error when the places are still being read.
+    fn linkAt(v: *Viewer, l: *Loaded, pt: PagePoint, ms: i64) error{Busy}!?docmod.Link {
+        if (l.buf.doc.linkAt(pt.page, pt.x, pt.y)) |lk| return lk;
+        var list: std.ArrayList(docmod.Link) = .empty;
+        defer list.deinit(v.gpa);
+        const all_read = v.textLinks(l, pt.page, ms, &list);
+        for (list.items) |lk| {
+            const r = lk.rect;
+            // Include the brackets around a number.
+            if (pt.x >= r.x - 3 and pt.x <= r.x + r.w + 3 and pt.y >= r.y and pt.y <= r.y + r.h) return lk;
+        }
+        return if (all_read) null else error.Busy;
+    }
+
+    /// Reads places for up to `ms`. Returns whether all pages are done.
+    fn readPlaces(v: *Viewer, l: *Loaded, ms: i64) bool {
+        const b = l.buf;
+        const until = c.g_get_monotonic_time() + ms * 1000;
+        while (b.places.pages < b.texts.len) {
+            if (c.g_get_monotonic_time() > until) {
+                b.places_wanted = true;
+                v.wakeIdle();
+                return false;
+            }
+            const i = b.places.pages;
+            if (b.texts[i]) |pt| {
+                b.places.add(v.gpa, pt) catch {};
+                continue;
+            }
+            // Not kept, as the text of a long book takes a lot of memory.
+            var raw = b.doc.pageText(i) catch {
+                b.places.pages += 1;
+                continue;
+            };
+            defer raw.deinit(v.gpa);
+            var pt = columns.readingOrder(v.gpa, raw) catch {
+                b.places.pages += 1;
+                continue;
+            };
+            defer pt.deinit(v.gpa);
+            b.places.add(v.gpa, pt) catch {};
+        }
+        return true;
+    }
+
+    fn wakeIdle(v: *Viewer) void {
+        if (v.idle_id == 0) v.idle_id = c.g_idle_add(&onIdle, v);
     }
 
     fn hintKey(v: *Viewer, key: input.Key) void {
@@ -2643,7 +2744,11 @@ pub const Viewer = struct {
                 if (v.p.zoom_mode == .fit_column) if (p.top) |y| if (v.doc()) |l| {
                     v.fitStop(v.stopNear(l, @min(p.index, l.lay.sizes.len - 1), p.left, y));
                 };
-                v.gotoPage(p.index, p.top, false);
+                var top = p.top;
+                if (p.above) if (v.doc()) |l| {
+                    top = @max(0, p.top.? - 0.6 * v.p.vh / l.lay.ppu);
+                };
+                v.gotoPage(p.index, top, false);
             },
             .uri => |u| {
                 const launcher = c.gtk_uri_launcher_new(u.ptr);
@@ -5655,6 +5760,7 @@ fn onRightClick(gesture: ?*anyopaque, _: c_int, x: f64, y: f64, data: c.gpointer
 
 fn onPreview(data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
+    const timer = v.preview_timer;
     v.preview_timer = 0;
     if (v.mode != .normal or v.drag_pane != null) return 0;
     const saved = v.p;
@@ -5664,7 +5770,12 @@ fn onPreview(data: c.gpointer) callconv(.c) c.gboolean {
     if (p.hover != null or p.sx != p.tx or p.sy != p.ty) return 0;
     const pt = v.pagePoint(v.ptr_x - p.x, v.ptr_y - p.y) orelse return 0;
     const l = v.doc() orelse return 0;
-    if (l.buf.doc.linkAt(pt.page, pt.x, pt.y)) |link| v.showPreview(link, false);
+    const link = v.linkAt(l, pt, 30) catch {
+        // Look again when more places have been read.
+        v.preview_timer = timer;
+        return 1;
+    };
+    if (link) |lk| v.showPreview(lk, false);
     return 0;
 }
 
@@ -5737,7 +5848,7 @@ fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) cal
     const l = v.doc() orelse return;
     if (n_press == 2) if (v.movableAt(x - p.x, y - p.y)) |ref| return v.editAnnot(l, ref, false);
     const pt = v.pagePoint(x - p.x, y - p.y) orelse return;
-    if (l.buf.doc.linkAt(pt.page, pt.x, pt.y)) |link| {
+    if (v.linkAt(l, pt, 300) catch return v.toast(places_busy, .{})) |link| {
         defer link.target.deinit(v.gpa);
         v.follow(link.target);
     }
@@ -5777,6 +5888,10 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     }
     v.p = saved;
     if (v.renderThumb()) return 1;
+    for (v.panes.items) |q| {
+        const l = if (q.loaded) |*x| x else continue;
+        if (l.buf.places_wanted and !v.readPlaces(l, 10)) return 1;
+    }
     v.idle_id = 0;
     return 0;
 }

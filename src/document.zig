@@ -19,7 +19,13 @@ pub var settings: *const config.Settings = &default_settings;
 
 pub const Target = union(enum) {
     /// Coordinates in points from the top-left corner of the page.
-    page: struct { index: usize, top: ?f64 = null, left: ?f64 = null },
+    page: struct {
+        index: usize,
+        top: ?f64 = null,
+        left: ?f64 = null,
+        /// What it shows is above `top`, as a figure is above its caption.
+        above: bool = false,
+    },
     uri: [:0]u8,
 
     pub fn deinit(self: Target, gpa: std.mem.Allocator) void {
@@ -782,11 +788,14 @@ pub const Document = struct {
     /// Glyph boxes of page `i` (top-left points).
     pub fn pageText(self: *Document, i: usize) !text_mod.PageText {
         if (self.djvu) |*d| return text_mod.PageText.init(self.gpa, try d.pageText(self.gpa, i));
-        const raw = c.poppler_page_get_text(self.pages[i]);
+        // A page object keeps its text, which adds up in a long document.
+        const page = c.poppler_document_get_page(self.doc, @intCast(i)) orelse return error.NoSuchPage;
+        defer c.g_object_unref(page);
+        const raw = c.poppler_page_get_text(page);
         defer c.g_free(raw);
         var rects: [*c]c.PopplerRectangle = null;
         var n: c.guint = 0;
-        const ok = c.poppler_page_get_text_layout(self.pages[i], &rects, &n) != 0;
+        const ok = c.poppler_page_get_text_layout(page, &rects, &n) != 0;
         defer c.g_free(rects);
         var chars: std.ArrayList(text_mod.Char) = .empty;
         errdefer chars.deinit(self.gpa);
