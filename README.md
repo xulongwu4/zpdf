@@ -40,6 +40,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `i` or `^r` | dark pages (recolor that keeps hues) |
 | `F` | fullscreen |
 | `o`, `R` | open a file, reload |
+| `O` | recent files, last opened first (j/k to move, Enter to open, Esc to close); also works before any file is open |
 | `v` | visual mode: select text (or drag with the mouse) |
 | `;` | label every word on screen; typing a label starts visual mode there |
 | `A` | annotation list |
@@ -303,7 +304,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
 `bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
-`jump-back`, `jump-forward`, `reload`, `open`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
+`jump-back`, `jump-forward`, `reload`, `open`, `recent`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
 `close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
 `pane-to-tab`, and `nop` (do nothing). `unmap <key>` disables a key, like `map <key> nop`. Counts work

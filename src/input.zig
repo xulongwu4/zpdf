@@ -66,6 +66,7 @@ pub const Action = enum {
     jump_forward,
     reload,
     open,
+    recent,
     quit,
     tab_next,
     tab_prev,
@@ -238,6 +239,7 @@ pub const Parser = struct {
             'D' => .draw,
             'R' => .reload,
             'o' => .open,
+            'O' => .recent,
             'q' => .quit,
             else => .none,
         } };
@@ -416,6 +418,8 @@ test "simple keys" {
     try t.expectEqual(Action.thumbnails, p.feed(.ch('t')).action);
     try t.expectEqual(Action.thumb_strip, p.feed(.ch('T')).action);
     try t.expectEqual(Action.draw, p.feed(.ch('D')).action);
+    try t.expectEqual(Action.open, p.feed(.ch('o')).action);
+    try t.expectEqual(Action.recent, p.feed(.ch('O')).action);
     try t.expectEqual(Action.tab_next, feedStr(&p, "gt").action);
 }
 

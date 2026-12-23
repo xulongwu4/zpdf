@@ -25,7 +25,7 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, bookmarks, move, thumbs, draw };
+const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, bookmarks, recent, move, thumbs, draw };
 
 /// Draw-mode tools.
 const Tool = enum {
@@ -334,6 +334,12 @@ pub const Viewer = struct {
     bmark_sel: usize = 0,
     bmark_top: usize = 0,
 
+    /// Recent files list (`O`): paths, last opened first, in `recent_arena`.
+    recent_arena: std.heap.ArenaAllocator,
+    recents: []const []const u8 = &.{},
+    recent_sel: usize = 0,
+    recent_top: usize = 0,
+
     /// Thumbnail grid (`t`): selected page, scroll offset, typed count.
     thumb_sel: usize = 0,
     thumb_scroll: f64 = 0,
@@ -450,6 +456,7 @@ pub const Viewer = struct {
         v.* = .{
             .gpa = gpa,
             .comp_arena = .init(gpa),
+            .recent_arena = .init(gpa),
             .window = win,
             .area = area,
             .title_label = label,
@@ -628,6 +635,7 @@ pub const Viewer = struct {
         v.stroke.deinit(v.gpa);
         v.strokes.deinit(v.gpa);
         v.comp_arena.deinit();
+        v.recent_arena.deinit();
         v.freeFonts();
         c.g_object_unref(v.font_css);
         v.gpa.destroy(v);
@@ -651,7 +659,10 @@ pub const Viewer = struct {
     /// Shows `path` in `p`, sharing the buffer when another pane has it open.
     fn openInto(v: *Viewer, p: *Pane, path: [*:0]const u8) bool {
         const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path) orelse return false;
-        if (v.attach(p, b)) return true;
+        if (v.attach(p, b)) {
+            addRecent(b);
+            return true;
+        }
         if (b.refs == 0) b.destroy(v.gpa);
         v.toast("Out of memory", .{});
         return false;
@@ -1619,6 +1630,7 @@ pub const Viewer = struct {
             .visual => v.visualKey(key),
             .annots => v.annotsKey(key),
             .bookmarks => v.bookmarksKey(key),
+            .recent => v.recentKey(key),
             .move => v.moveKey(key),
             .thumbs => v.thumbKey(key),
             .draw => v.drawKey(key),
@@ -1694,6 +1706,7 @@ pub const Viewer = struct {
             .jump_forward => v.jumpForward(),
             .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) v.reload(),
             .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
+            .recent => v.openRecent(),
             .quit => v.closePane(false, "q again"),
             .tab_next => if (r.count) |k| v.gotoTab(k) else v.cycleTab(true, 1),
             .tab_prev => v.cycleTab(false, n),
@@ -2156,6 +2169,101 @@ pub const Viewer = struct {
     fn followBookmark(v: *Viewer, l: *Loaded, i: usize) void {
         v.mode = .normal;
         v.jumpToBookmark(l, i);
+    }
+
+    // ── recent files ────────────────────────────────────────────────────
+
+    /// Adds `b`'s file to the desktop's recent files, or moves it to the front.
+    fn addRecent(b: *const Buffer) void {
+        const file = c.g_file_new_for_path(b.doc.path.ptr);
+        defer c.g_object_unref(file);
+        const uri = c.g_file_get_uri(file);
+        defer c.g_free(uri);
+        const mime: [*:0]const u8 = if (b.doc.djvu != null) "image/vnd.djvu" else "application/pdf";
+        var data = std.mem.zeroes(c.GtkRecentData);
+        data.mime_type = @constCast(mime);
+        data.app_name = @constCast(recent_app);
+        data.app_exec = @constCast("zpdf %f");
+        _ = c.gtk_recent_manager_add_full(c.gtk_recent_manager_get_default(), uri, &data);
+    }
+
+    /// Fills `recents` with the existing files zpdf has opened, last opened first.
+    fn loadRecents(v: *Viewer) !void {
+        v.recents = &.{};
+        _ = v.recent_arena.reset(.retain_capacity);
+        const a = v.recent_arena.allocator();
+        const Item = struct {
+            path: []const u8,
+            time: i64,
+            fn newer(_: void, x: @This(), y: @This()) bool {
+                return x.time > y.time;
+            }
+        };
+        var items: std.ArrayList(Item) = .empty;
+        const infos = c.gtk_recent_manager_get_items(c.gtk_recent_manager_get_default());
+        defer c.g_list_free_full(infos, @ptrCast(&c.gtk_recent_info_unref));
+        var node = infos;
+        while (node != null) : (node = node.*.next) {
+            const info: *c.GtkRecentInfo = @ptrCast(@alignCast(node.*.data));
+            var stamp: ?*c.GDateTime = null;
+            if (c.gtk_recent_info_get_application_info(info, recent_app, null, null, @ptrCast(&stamp)) == 0) continue;
+            if (c.gtk_recent_info_exists(info) == 0) continue;
+            const path = c.g_filename_from_uri(c.gtk_recent_info_get_uri(info), null, null) orelse continue;
+            defer c.g_free(path);
+            const time = if (stamp) |s| c.g_date_time_to_unix_usec(s) else 0;
+            try items.append(a, .{ .path = try a.dupe(u8, std.mem.span(path)), .time = time });
+        }
+        std.mem.sort(Item, items.items, {}, Item.newer);
+        const paths = try a.alloc([]const u8, items.items.len);
+        for (paths, items.items) |*p, it| p.* = it.path;
+        v.recents = paths;
+    }
+
+    fn openRecent(v: *Viewer) void {
+        v.loadRecents() catch return v.toast("Out of memory", .{});
+        if (v.recents.len == 0) return v.toast("No recent files", .{});
+        v.recent_sel = 0;
+        v.recent_top = 0;
+        v.mode = .recent;
+    }
+
+    fn recentKey(v: *Viewer, key: input.Key) void {
+        const n = v.recents.len;
+        const sel = v.recent_sel;
+        var next: usize = sel;
+        if (key.special) |s| switch (s) {
+            .escape => v.mode = .normal,
+            .enter, .right => return v.pickRecent(sel),
+            .up => next = sel -| 1,
+            .down => next = sel + 1,
+            .page_up => next = sel -| 10,
+            .page_down => next = sel + 10,
+            .home => next = 0,
+            .end => next = n - 1,
+            else => {},
+        } else if (key.ctrl) switch (key.char) {
+            'd', 'f' => next = sel + 10,
+            'u', 'b' => next = sel -| 10,
+            else => {},
+        } else switch (key.char) {
+            'j' => next = sel + 1,
+            'k' => next = sel -| 1,
+            'g' => next = 0,
+            'G' => next = n - 1,
+            'l', 'o', ' ' => return v.pickRecent(sel),
+            'q', 'O' => v.mode = .normal,
+            else => {},
+        }
+        v.recent_sel = @min(next, n - 1);
+    }
+
+    /// Opens the recent file `i` in the focused pane.
+    fn pickRecent(v: *Viewer, i: usize) void {
+        v.mode = .normal;
+        if (!v.allowDiscard(v.openLoses(), false, ":open! <path>")) return;
+        var buf: [4096]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buf, "{s}", .{v.recents[i]}, 0) catch return v.toast("Path too long", .{});
+        _ = v.openPath(path.ptr);
     }
 
     // ── link hints ──────────────────────────────────────────────────────
@@ -3383,14 +3491,15 @@ pub const Viewer = struct {
             defer c.cairo_destroy(cr);
             v.drawEmpty(cr, p.w, p.h);
         }
-        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks or v.mode == .thumbs);
+        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks or v.mode == .recent or v.mode == .thumbs);
         if (focused) switch (v.mode) {
-            .outline, .annots, .bookmarks => {
+            .outline, .annots, .bookmarks, .recent => {
                 const cr = cairoNode(s, 0, 0, p.w, p.h);
                 defer c.cairo_destroy(cr);
                 switch (v.mode) {
                     .outline => v.drawOutline(cr, p.w, p.h),
                     .annots => v.drawAnnots(cr, p.w, p.h),
+                    .recent => v.drawRecent(cr, p.w, p.h),
                     else => v.drawBookmarks(cr, p.w, p.h),
                 }
             },
@@ -3980,7 +4089,7 @@ pub const Viewer = struct {
     }
 
     fn drawScrollbar(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64, vh: f64) void {
-        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks))) return;
+        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks or v.mode == .recent))) return;
         const track = vh - 12;
         const th = @max(32, track * vh / l.lay.total_h);
         const frac = v.p.sy / v.maxScroll()[1];
@@ -4016,7 +4125,7 @@ pub const Viewer = struct {
         const title = "zpdf";
         _ = drawText(cr, title, v.f_hero, cx - measure(cr, title, v.f_hero) / 2, cy - 16, theme.fg, 0.92, null);
 
-        const segs = [_]Seg{ .{ .text = "Press " }, .{ .text = "o", .cap = true }, .{ .text = " to open a document     " }, .{ .text = "?", .cap = true }, .{ .text = " for shortcuts" } };
+        const segs = [_]Seg{ .{ .text = "Press " }, .{ .text = "o", .cap = true }, .{ .text = " to open a document     " }, .{ .text = "O", .cap = true }, .{ .text = " for recent files     " }, .{ .text = "?", .cap = true }, .{ .text = " for shortcuts" } };
         const total = v.drawSegs(cr, &segs, 0, 0, false);
         _ = v.drawSegs(cr, &segs, cx - total / 2, cy + 28, true);
     }
@@ -4278,6 +4387,54 @@ pub const Viewer = struct {
         }
     }
 
+    fn drawRecent(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
+        c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+        c.cairo_paint(cr);
+
+        const pw = sidePanelWidth(w, 0.6, 640);
+        setColor(cr, theme.panel, 1);
+        c.cairo_rectangle(cr, 0, 0, pw, h);
+        c.cairo_fill(cr);
+        setColor(cr, theme.border, 1);
+        c.cairo_rectangle(cr, pw - 1, 0, 1, h);
+        c.cairo_fill(cr);
+
+        _ = drawText(cr, "Recent files", v.f_title, 22, 30, theme.fg, 1, null);
+
+        const row_h: f64 = 30;
+        const y0: f64 = 56;
+        const rows: usize = @intFromFloat(@max(1, @floor((h - y0 - 8) / row_h)));
+        if (v.recent_sel < v.recent_top) v.recent_top = v.recent_sel;
+        if (v.recent_sel >= v.recent_top + rows) v.recent_top = v.recent_sel + 1 - rows;
+
+        const home = std.mem.span(c.g_get_home_dir());
+        var i = v.recent_top;
+        var ry = y0;
+        while (i < v.recents.len and i < v.recent_top + rows) : ({
+            i += 1;
+            ry += row_h;
+        }) {
+            const selected = i == v.recent_sel;
+            if (selected) {
+                roundRect(cr, 10, ry + 2, pw - 20, row_h - 4, 7);
+                setColor(cr, theme.panel_hi, 1);
+                c.cairo_fill(cr);
+                roundRect(cr, 10, ry + 8, 3, row_h - 16, 1.5);
+                setColor(cr, theme.accent, 1);
+                c.cairo_fill(cr);
+            }
+            const path = v.recents[i];
+            const mid = ry + row_h / 2;
+            const nw = drawText(cr, std.fs.path.basename(path), v.f_ui, 22, mid, theme.fg, if (selected) 1 else 0.8, (pw - 44) * 0.65);
+            // The folder, with the home directory shortened to ~.
+            const dir = std.fs.path.dirname(path) orelse "/";
+            const in_home = std.mem.startsWith(u8, dir, home) and (dir.len == home.len or dir[home.len] == '/');
+            var dbuf: [4096]u8 = undefined;
+            const shown = if (in_home) std.fmt.bufPrint(&dbuf, "~{s}", .{dir[home.len..]}) catch dir else dir;
+            _ = drawText(cr, shown, v.f_ui, 22 + nw + 14, mid, theme.muted, 1, pw - 44 - nw - 14);
+        }
+    }
+
     const help_rows = [_][2][]const u8{
         .{ "j  k", "scroll down / up" },
         .{ "h  l", "scroll left / right" },
@@ -4306,7 +4463,7 @@ pub const Viewer = struct {
         .{ "i  ^r", "dark pages" },
         .{ "F", "fullscreen" },
         .{ ":", "command line" },
-        .{ "o", "open a file" },
+        .{ "o  O", "open a file / a recent file" },
         .{ "R", "reload" },
         .{ "gt  gT", "next / previous tab" },
         .{ "^w v  ^w s", "split right / below" },
@@ -4464,9 +4621,9 @@ pub const Viewer = struct {
                 rx -= drawRight(cr, std.fmt.bufPrint(&cbuf, "{d}", .{v.thumb_count}) catch "", v.f_mono, rx, mid, theme.accent) + 18;
             }
         };
-        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .bookmarks or v.mode == .move or v.mode == .draw) {
+        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .bookmarks or v.mode == .recent or v.mode == .move or v.mode == .draw) {
             const tip: []const u8 = switch (v.mode) {
-                .outline => "j k move   \u{21b5} open   esc close",
+                .outline, .recent => "j k move   \u{21b5} open   esc close",
                 .visual => "; word   [n]m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
                 .annots => "j k select   \u{21b5} go   e edit   m move   1-9 color   d delete   esc back",
                 .bookmarks => "j k move   \u{21b5} go   d delete   esc close",
@@ -4830,6 +4987,9 @@ fn pixelDiff(a: *const [4]u8, b: *const [4]u8) u32 {
     for (0..3) |ch| d = @max(d, @as(u32, @abs(@as(i32, a[ch]) - @as(i32, b[ch]))));
     return d;
 }
+
+/// The name zpdf registers under in the desktop's recent files.
+const recent_app: [*:0]const u8 = "zpdf";
 
 /// Width of a side panel over a pane `w` wide: `frac` of the pane, at most
 /// `max`, and at least 220 px (or the whole pane when it is narrower).
