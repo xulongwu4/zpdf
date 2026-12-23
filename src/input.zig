@@ -42,6 +42,7 @@ pub const Action = enum {
     zoom_reset,
     fit_width,
     fit_page,
+    fit_column,
     search,
     search_next,
     search_prev,
@@ -219,6 +220,7 @@ pub const Parser = struct {
             'z' => .zoom_reset,
             's', 'w' => .fit_width,
             'a' => .fit_page,
+            'c' => .fit_column,
             '/' => .search,
             'n' => .search_next,
             'N' => .search_prev,
@@ -313,6 +315,7 @@ pub const Command = union(enum) {
     zoom: f64,
     fit_width,
     fit_page,
+    fit_column,
     recolor,
     help,
     outline,
@@ -374,6 +377,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "z", "zoom" })) {
         if (eq(arg, &.{"width"})) return .fit_width;
         if (eq(arg, &.{"page"})) return .fit_page;
+        if (eq(arg, &.{"column"})) return .fit_column;
         const num = std.mem.trimEnd(u8, arg, "%");
         const v = std.fmt.parseFloat(f64, num) catch return .unknown;
         if (!(v > 0)) return .unknown;
@@ -382,6 +386,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{"fit"})) {
         if (eq(arg, &.{ "width", "w", "" })) return .fit_width;
         if (eq(arg, &.{ "page", "p" })) return .fit_page;
+        if (eq(arg, &.{ "column", "c" })) return .fit_column;
         return .unknown;
     }
     if (eq(name, &.{ "recolor", "dark" })) return .recolor;
@@ -530,6 +535,8 @@ test "commands" {
     try t.expectEqual(@as(u32, 3), parseCommand("page 3").page);
     try t.expectEqual(@as(f64, 150), parseCommand("zoom 150%").zoom);
     try t.expectEqual(Command.fit_page, parseCommand("fit page"));
+    try t.expectEqual(Command.fit_column, parseCommand("fit column"));
+    try t.expectEqual(Command.fit_column, parseCommand("zoom column"));
     try t.expectEqualStrings("/tmp/a b.pdf", parseCommand("open /tmp/a b.pdf").open.path);
     try t.expectEqualStrings("chapter 2", parseCommand("bmark  chapter 2 ").bmark);
     try t.expectEqualStrings("a", parseCommand("bdelete a").bdelete);

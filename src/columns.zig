@@ -32,7 +32,7 @@ pub fn readingOrder(gpa: std.mem.Allocator, pt: PageText) !PageText {
         const run = stacked(pt, i);
         if (run >= 4) {
             for (order[n..][0..run], i..) |*o, li| o.* = @intCast(li);
-            try areas.append(gpa, .{ .start = n, .end = n + run, .rect = extent(pt, order[n..][0..run]) });
+            try areas.append(gpa, .{ .start = n, .end = n + run, .rect = extent(pt, order[n..][0..run]), .part = .rotated });
             n += run;
         }
         i += run;
@@ -137,7 +137,7 @@ fn arrange(gpa: std.mem.Allocator, pt: PageText, order: []u32, first: usize, reg
         if (!last) continue;
         const part = order[start .. i + 1];
         if (p.side == .across) {
-            try areas.append(gpa, .{ .start = first + start, .end = first + i + 1, .rect = extent(pt, part) });
+            try areas.append(gpa, .{ .start = first + start, .end = first + i + 1, .rect = extent(pt, part), .part = .across });
         } else {
             var end = i + 1;
             while (end < places.len and places[end].band == p.band and places[end].side != .across) end += 1;
@@ -148,6 +148,96 @@ fn arrange(gpa: std.mem.Allocator, pt: PageText, order: []u32, first: usize, reg
         }
         start = i + 1;
     }
+}
+
+/// The most height in points that a header or footer of one row takes.
+const row_h = 16;
+
+/// The parts of a page to read one after another at a zoom that fits each to
+/// the window: its columns, and the wide parts between them, such as a title
+/// or a figure with its caption. `pt` comes from `readingOrder`. Empty when the
+/// page has no text.
+pub fn stops(gpa: std.mem.Allocator, pt: PageText) ![]Rect {
+    var out: std.ArrayList(Rect) = .empty;
+    errdefer out.deinit(gpa);
+    var col_w: f64 = 0;
+    for (pt.areas) |a| if (a.part == .column and running(pt, a)) {
+        col_w = @max(col_w, tight(pt, a).w);
+    };
+    // The wide part being collected.
+    var wide: ?Rect = null;
+    var floor: f64 = 0;
+    var i: usize = 0;
+    while (i < pt.areas.len) {
+        const from = i;
+        const part = pt.areas[i].part;
+        while (i < pt.areas.len and pt.areas[i].part == part) i += 1;
+        const group = pt.areas[from..i];
+        if (part == .rotated) continue;
+        const text_columns = part == .column and for (group) |a| {
+            if (running(pt, a)) break true;
+        } else false;
+        if (!text_columns) {
+            // Few short lines side by side are the labels of a figure or a table.
+            for (group) |a| {
+                const r = tight(pt, a);
+                wide = if (wide) |w| text.unite(w, r) else r;
+            }
+            continue;
+        }
+        if (wide) |w| {
+            // A single row at the top is a running header.
+            if (out.items.len > 0 or w.h > row_h) try out.append(gpa, raise(atLeast(w, col_w), floor));
+            floor = w.y + w.h;
+            wide = null;
+        }
+        var top = std.math.inf(f64);
+        for (group) |a| top = @min(top, tight(pt, a).y);
+        var bottom: f64 = 0;
+        for (group) |a| {
+            var r = tight(pt, a);
+            bottom = @max(bottom, r.y + r.h);
+            // A figure can be above the first line of a column.
+            r.h += r.y - top;
+            r.y = top;
+            r.w = @max(r.w, col_w);
+            try out.append(gpa, raise(r, floor));
+        }
+        floor = bottom;
+    }
+    // A single row at the bottom is the page number.
+    if (wide) |w| if (out.items.len == 0 or w.h > row_h) try out.append(gpa, raise(atLeast(w, col_w), floor));
+    return out.toOwnedSlice(gpa);
+}
+
+/// Whether the area holds a few lines of running text.
+fn running(pt: PageText, a: Area) bool {
+    const w = tight(pt, a).w;
+    var n: usize = 0;
+    for (pt.lines[a.start..a.end]) |ln| {
+        if (ln.end - ln.start > 20 and ln.rect.w > 0.8 * w) n += 1;
+    }
+    return n >= 3;
+}
+
+/// The box around the lines of an area.
+fn tight(pt: PageText, a: Area) Rect {
+    var box = pt.lines[a.start].rect;
+    for (pt.lines[a.start + 1 .. a.end]) |ln| box = text.unite(box, ln.rect);
+    return box;
+}
+
+fn atLeast(r: Rect, w: f64) Rect {
+    if (r.w >= w) return r;
+    return .{ .x = r.x - (w - r.w) / 2, .y = r.y, .w = w, .h = r.h };
+}
+
+/// Extends `r` up over a gap below `floor` that is large enough for a figure,
+/// except for a page margin.
+fn raise(r: Rect, floor: f64) Rect {
+    const top = if (floor > 0) floor else 36;
+    if (r.y - top < 72) return r;
+    return .{ .x = r.x, .y = top, .w = r.w, .h = r.y + r.h - top };
 }
 
 fn middle(r: Rect) f64 {
@@ -328,4 +418,39 @@ test "the pointer stays in its column" {
     // The page number in the gutter does not move its middle.
     try t.expectEqual(@as(u32, 1), out.line_of[out.nearest(104, 25).?]);
     try t.expectEqual(@as(u32, 4), out.line_of[out.nearest(106, 25).?]);
+}
+
+fn expectStops(items: []const Item, want: []const Rect) !void {
+    var chars: std.ArrayList(text.Char) = .empty;
+    errdefer chars.deinit(t.allocator);
+    for (items) |it| {
+        for (it.s, 0..) |ch, i| try chars.append(t.allocator, .{ .cp = ch, .rect = .{ .x = it.x + 5 * @as(f64, @floatFromInt(i)), .y = it.y, .w = 5, .h = 10 } });
+        try chars.append(t.allocator, .{ .cp = '\n', .rect = .{ .x = it.x, .y = it.y, .w = 0, .h = 10 } });
+    }
+    var pt = try PageText.init(t.allocator, try chars.toOwnedSlice(t.allocator));
+    defer pt.deinit(t.allocator);
+    var ordered = try readingOrder(t.allocator, pt);
+    defer ordered.deinit(t.allocator);
+    const got = try stops(t.allocator, ordered);
+    defer t.allocator.free(got);
+    try t.expectEqualSlices(Rect, want, got);
+}
+
+test "stops: title, then each column with the figure above it" {
+    const line = body ++ "abcd";
+    try expectStops(&.{
+        .{ .s = body ++ body, .x = 25, .y = 40 }, .{ .s = body ++ body, .x = 25, .y = 52 },
+        .{ .s = line, .x = 0, .y = 80 },          .{ .s = line, .x = 0, .y = 92 },
+        .{ .s = line, .x = 0, .y = 104 },         .{ .s = line, .x = 0, .y = 116 },
+        .{ .s = line, .x = 130, .y = 92 },        .{ .s = line, .x = 130, .y = 104 },
+        .{ .s = line, .x = 130, .y = 116 },       .{ .s = "7", .x = 122, .y = 140 },
+    }, &.{
+        .{ .x = 25, .y = 40, .w = 200, .h = 22 },
+        .{ .x = 0, .y = 80, .w = 120, .h = 46 },
+        .{ .x = 130, .y = 80, .w = 120, .h = 46 },
+    });
+}
+
+test "stops: a page without text has none" {
+    try expectStops(&.{}, &.{});
 }

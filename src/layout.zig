@@ -18,6 +18,8 @@ pub const Rect = struct {
 pub const Anchor = struct {
     page: usize,
     offset_pt: f64,
+    /// Where the view was centred on the page, when that matters.
+    x_pt: ?f64 = null,
 
     /// The top of the last page when the document has become too short.
     pub fn within(self: Anchor, pages: usize) Anchor {

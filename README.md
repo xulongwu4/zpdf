@@ -35,7 +35,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `f` | follow a link by its hint label |
 | `p` | preview a link by its hint label; `j` / `k` scroll, Enter follows, Esc dismisses |
 | `+` `-` `z` | zoom in / out / 100% |
-| `s` `a` | fit width / fit page |
+| `s` `a` `c` | fit width / fit page / fit column |
 | `/`, `n` `N` | search (smart case), next / previous match |
 | `i` or `^r` | dark pages (recolor that keeps hues) |
 | `F` | fullscreen |
@@ -64,6 +64,13 @@ scroll down / up. Scrolling stops at the page edges and leaves your reading
 position unchanged. Enter follows the original link. Move away from both
 the link and the popup to dismiss a hover preview. External links show the
 URL without opening it.
+
+### Column zoom
+
+`c` fits the column you are reading to the width of the pane. `space` then goes down that column and on to
+the top of the next one, and `^b` goes back the same way. Titles, wide figures and tables get a stop of their own,
+and the zoom changes only when the width clearly differs. Links, and `^o` after them, go to the right column.
+On a page without text, such as a scan, `c` fits the whole page width. `s`, `a` or any other zoom ends it.
 
 ## Thumbnails
 
@@ -320,7 +327,7 @@ to documents opened afterwards.
 `<Space>`, `<CR>`, `<Esc>`, `<Tab>`, `<BS>`, `<Up>`, `<PageDown>`, `<Home>`, `<F1>`, `<lt>`.
 Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-down`, `half-up`,
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
-`zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `search`, `search-next`, `search-prev`,
+`zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `fit-column`, `search`, `search-next`, `search-prev`,
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
 `bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
@@ -338,7 +345,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 |---|---|
 | `:42`, `:page 42` | go to page 42 |
 | `:open <path>`, `:open! <path>` | open in the current pane |
-| `:zoom 150`, `:zoom width`, `:fit page` | zoom |
+| `:zoom 150`, `:zoom width`, `:fit page`, `:fit column` | zoom |
 | `:dark`, `:toc`, `:fs`, `:annots`, `:bmarks`, `:help` | toggles and panels |
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
@@ -362,7 +369,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/djvu.zig` | djvulibre wrapper: DjVu page sizes, rendering, hidden text, outline |
 | `src/pdfgen.zig` | blank PDF whose pages hold a DjVu document's annotations |
 | `src/text.zig` | page text model: cursor motions and selection rectangles |
-| `src/columns.zig` | reading order of pages with several columns |
+| `src/columns.zig` | reading order and columns of a page |
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |

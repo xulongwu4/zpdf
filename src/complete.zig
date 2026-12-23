@@ -65,7 +65,8 @@ const color_words = blk: {
     break :blk &final;
 };
 
-const fit_words = [_][]const u8{ "width", "page" };
+const zoom_words = [_][]const u8{ "width", "page" };
+const fit_words = zoom_words ++ [_][]const u8{"column"};
 const bool_words = [_][]const u8{ "on", "off" };
 const font_set_words = [_][]const u8{ "pdf", "system" };
 
@@ -76,7 +77,7 @@ pub fn values(o: config.Option) []const []const u8 {
         .text_fonts => &font_set_words,
         .text_font => &config.font_names,
         .text_color, .highlight_color, .underline_color, .strikeout_color, .note_color, .highlight_palette, .recolor_lightcolor, .recolor_darkcolor, .draw_color => color_words,
-        .zoom => &fit_words,
+        .zoom => &zoom_words,
         else => &.{},
     };
 }
@@ -200,7 +201,7 @@ test "set, map and fit arguments" {
     try expectList("set recolor ", 12, "off");
     try expectList("map x half", 6, "half-down");
     try expectList("map <C-d> ", 10, "nop");
-    try expectList("fit ", 4, "page");
+    try expectList("fit ", 4, "column");
     try t.expect(context("map ").source == .none);
     try t.expect(context("set zoom width x").source == .none);
     try t.expect(context("set author ").source == .none);

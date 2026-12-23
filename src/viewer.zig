@@ -53,7 +53,10 @@ const Tool = enum {
 /// A drawing made this session, for undo: its buffer, page and poppler-core
 /// annotation (see `Document.annotCore`).
 const Stroke = struct { buf: *Buffer, page: usize, core: ?*anyopaque };
-const ZoomMode = enum { fit_width, fit_page, custom };
+const ZoomMode = enum { fit_width, fit_page, fit_column, custom };
+
+/// A part of a page that column zoom shows, from columns.stops.
+const Stop = struct { page: usize, idx: usize, rect: L.Rect };
 
 /// A rendered page, in its own colors and without highlights: dark mode
 /// and highlights are applied when it is drawn. `tex` wraps the same pixels
@@ -286,6 +289,9 @@ const Pane = struct {
     loaded: ?Loaded = null,
     zoom_mode: ZoomMode = .fit_width,
     zoom_pct: f64 = 100,
+    /// Where column zoom is, and the width in points that it fits.
+    column: ?Stop = null,
+    column_w: f64 = 0,
     sx: f64 = 0,
     sy: f64 = 0,
     tx: f64 = 0,
@@ -857,6 +863,7 @@ pub const Viewer = struct {
         p.match_idx = null;
         p.hover = null;
         p.pending_anchor = null;
+        p.column = null;
         p.layout_dirty = true;
         return true;
     }
@@ -891,7 +898,13 @@ pub const Viewer = struct {
             if (ql.buf != old) continue;
             // A pane that was never shown has no layout to read a position from.
             const anchor = if (ql.lay.total_h > 0) ql.lay.anchor(q.sy) else q.pending_anchor;
-            if (v.attach(q, b)) q.pending_anchor = if (anchor) |a| a.within(n) else null;
+            const column = q.column;
+            if (v.attach(q, b)) {
+                q.pending_anchor = if (anchor) |a| a.within(n) else null;
+                if (column) |s| if (s.page < n) {
+                    q.column = s;
+                };
+            }
         }
         if (b.refs == 0) b.destroy(v.gpa);
         v.resetMode();
@@ -926,6 +939,7 @@ pub const Viewer = struct {
         if (like) |o| {
             p.zoom_mode = o.zoom_mode;
             p.zoom_pct = o.zoom_pct;
+            p.column_w = o.column_w;
             p.tab = o.tab;
         } else switch (v.cfg.settings.zoom) {
             .width => p.zoom_mode = .fit_width,
@@ -1016,7 +1030,10 @@ pub const Viewer = struct {
                 return v.dropPane(p);
             }
         } else if (old.loaded) |*l| {
-            if (v.attach(p, l.buf)) p.pending_anchor = l.lay.anchor(old.sy);
+            if (v.attach(p, l.buf)) {
+                p.pending_anchor = l.lay.anchor(old.sy);
+                p.column = old.column;
+            }
         }
         const on = old.node;
         parent.* = .{ .parent = on.parent, .kind = .{ .split = .{ .cols = cols, .a = on, .b = p.node } } };
@@ -1317,6 +1334,7 @@ pub const Viewer = struct {
         return switch (v.p.zoom_mode) {
             .fit_width => L.fitWidth(l.lay.maxSize().w, v.p.vw),
             .fit_page => L.fitPage(l.lay.maxSize(), v.p.vw, v.p.vh),
+            .fit_column => @min(L.fitWidth(v.p.column_w, v.p.vw), zoom_max / 100 * L.ppu_100),
             .custom => v.p.zoom_pct / 100 * L.ppu_100,
         };
     }
@@ -1326,6 +1344,8 @@ pub const Viewer = struct {
         v.clearPreview();
         const l = v.doc() orelse return;
         if (v.p.vw <= 0 or v.p.vh <= 0) return;
+        // Another document was opened in the pane.
+        if (v.p.zoom_mode == .fit_column and v.p.column == null) v.p.zoom_mode = .fit_width;
         const had = l.lay.total_h > 0;
         var anchor: ?L.Anchor = null;
         var fx: f64 = 0.5;
@@ -1344,6 +1364,7 @@ pub const Viewer = struct {
             v.p.sx = (l.lay.docWidth() - v.p.vw) / 2;
             v.p.pending_anchor = null;
         }
+        if (v.p.zoom_mode == .fit_column) v.p.sx = v.stopX(l, v.p.column.?);
         const m = v.maxScroll();
         v.p.sx = std.math.clamp(v.p.sx, 0, m[0]);
         v.p.sy = std.math.clamp(v.p.sy, 0, m[1]);
@@ -1390,6 +1411,8 @@ pub const Viewer = struct {
         const l = v.doc() orelse return;
         const i = @min(idx, l.lay.sizes.len - 1);
         if (push) v.pushJump();
+        // Without a position on the page, reading starts at its first column.
+        if (v.p.zoom_mode == .fit_column and top == null) v.fitStop(v.stopNear(l, i, null, 0));
         const y = if (top) |t| l.lay.offsets[i] + t * l.lay.ppu - 12 else l.lay.offsets[i] - L.gap;
         v.scrollTo(v.p.tx, y, true);
     }
@@ -1400,30 +1423,40 @@ pub const Viewer = struct {
 
     fn pushJumpAt(v: *Viewer, y: f64) void {
         const l = v.doc() orelse return;
-        v.p.jumps.push(l.lay.anchor(y));
+        v.p.jumps.push(v.jumpAnchor(l, y));
     }
 
     /// `''`: goes to the position before the last jump and puts this one in
     /// its place, so that a second `''` returns.
     fn jumpSwap(v: *Viewer) void {
         const l = v.doc() orelse return;
-        v.jumpTo(l, v.p.jumps.swap(l.lay.anchor(v.p.ty)), "No earlier position");
+        v.jumpTo(l, v.p.jumps.swap(v.jumpAnchor(l, v.p.ty)), "No earlier position");
     }
 
     fn jumpBack(v: *Viewer) void {
         const l = v.doc() orelse return;
-        v.jumpTo(l, v.p.jumps.back(l.lay.anchor(v.p.ty)), "No earlier position");
+        v.jumpTo(l, v.p.jumps.back(v.jumpAnchor(l, v.p.ty)), "No earlier position");
     }
 
     fn jumpForward(v: *Viewer) void {
         const l = v.doc() orelse return;
-        v.jumpTo(l, v.p.jumps.forward(l.lay.anchor(v.p.ty)), "No later position");
+        v.jumpTo(l, v.p.jumps.forward(v.jumpAnchor(l, v.p.ty)), "No later position");
     }
 
     /// Shows a position from the jump list, or says why there is none.
     fn jumpTo(v: *Viewer, l: *Loaded, to: ?L.Anchor, comptime none: []const u8) void {
         const a = to orelse return v.toast("{s}", .{if (v.p.jumps.len == 0) "Jump list is empty" else none});
+        if (v.p.zoom_mode == .fit_column) {
+            v.fitStop(v.stopNear(l, a.page, a.x_pt, a.offset_pt + v.p.vh / 4 / l.lay.ppu));
+        }
         v.scrollTo(v.p.tx, l.lay.resolve(a), true);
+    }
+
+    /// The position for the jump list. In column zoom it includes the column.
+    fn jumpAnchor(v: *Viewer, l: *Loaded, y: f64) L.Anchor {
+        var a = l.lay.anchor(y);
+        if (v.p.zoom_mode == .fit_column) a.x_pt = (v.p.tx + v.p.vw / 2 - l.lay.pageRect(a.page).x) / l.lay.ppu;
+        return a;
     }
 
     fn setZoom(v: *Viewer, pct: f64) void {
@@ -1441,6 +1474,146 @@ pub const Viewer = struct {
         v.relayout();
         v.queueDraw();
         v.toast("{s}", .{if (m == .fit_width) "Fit width" else "Fit page"});
+    }
+
+    // ── column zoom ─────────────────────────────────────────────────────
+
+    /// Fits the column in view to the pane and keeps the reading position.
+    fn setFitColumn(v: *Viewer) void {
+        const l = v.doc() orelse return;
+        const s = v.currentStop(l);
+        const top = l.lay.anchor(v.p.ty);
+        v.p.zoom_mode = .fit_column;
+        v.p.column = s;
+        v.p.column_w = s.rect.w;
+        v.relayout();
+        const r = stopRect(l, s);
+        const lo = r.y - 12;
+        v.scrollTo(v.p.tx, std.math.clamp(l.lay.resolve(top), lo, @max(lo, r.y + r.h + 12 - v.p.vh)), false);
+        v.toast("Fit column", .{});
+    }
+
+    /// The parts of page `i` in reading order; the whole page when it has no text.
+    fn pageStops(v: *Viewer, l: *Loaded, i: usize) []L.Rect {
+        const pt = v.pageText(l, i) orelse return &.{};
+        return columns.stops(v.gpa, pt.*) catch &.{};
+    }
+
+    fn wholePage(l: *Loaded, i: usize) Stop {
+        const s = l.lay.sizes[i];
+        return .{ .page = i, .idx = 0, .rect = .{ .x = 0, .y = 0, .w = s.w, .h = s.h } };
+    }
+
+    /// The part of page `i` nearest to a point on it, in points. Without `x`,
+    /// the first of the parts at the same height.
+    fn stopNear(v: *Viewer, l: *Loaded, i: usize, x: ?f64, y: f64) Stop {
+        const all = v.pageStops(l, i);
+        defer v.gpa.free(all);
+        var best = wholePage(l, i);
+        var best_d = std.math.inf(f64);
+        for (all, 0..) |r, k| {
+            const dx = if (x) |px| @max(0, r.x - px, px - r.x - r.w) else 0;
+            const d = dx + @max(0, r.y - y, y - r.y - r.h);
+            if (d < best_d) {
+                best_d = d;
+                best = .{ .page = i, .idx = k, .rect = r };
+            }
+        }
+        return best;
+    }
+
+    /// The part being read: the last one shown while it is in view, else the
+    /// one nearest to the upper part of the view.
+    fn currentStop(v: *Viewer, l: *Loaded) Stop {
+        const p = v.p;
+        const cx = p.tx + p.vw / 2;
+        if (p.zoom_mode == .fit_column) if (p.column) |s| {
+            const r = stopRect(l, s);
+            if (cx > r.x and cx < r.x + r.w and r.y < p.ty + p.vh and r.y + r.h > p.ty) return s;
+        };
+        const y = p.ty + p.vh / 4;
+        const i = l.lay.pageAt(y);
+        const o = l.lay.pageRect(i);
+        const x: ?f64 = if (o.w > p.vw) (cx - o.x) / l.lay.ppu else null;
+        return v.stopNear(l, i, x, (y - o.y) / l.lay.ppu);
+    }
+
+    /// `s` in document pixels.
+    fn stopRect(l: *Loaded, s: Stop) L.Rect {
+        const o = l.lay.pageRect(s.page);
+        const k = l.lay.ppu;
+        return .{ .x = o.x + s.rect.x * k, .y = o.y + s.rect.y * k, .w = s.rect.w * k, .h = s.rect.h * k };
+    }
+
+    /// Horizontal scroll position that centres `s`.
+    fn stopX(v: *Viewer, l: *Loaded, s: Stop) f64 {
+        const r = stopRect(l, s);
+        return std.math.clamp(r.x + (r.w - v.p.vw) / 2, 0, v.maxScroll()[0]);
+    }
+
+    /// Centres `s` horizontally. Changes the zoom only when the width of `s`
+    /// differs clearly, so that similar columns keep the same text size.
+    fn fitStop(v: *Viewer, s: Stop) void {
+        const l = v.doc() orelse return;
+        v.p.column = s;
+        const w = s.rect.w * l.lay.ppu;
+        if (w > v.p.vw - 16 or w < 0.85 * (v.p.vw - 2 * L.pad)) {
+            v.p.column_w = s.rect.w;
+            v.relayout();
+        }
+        v.p.tx = v.stopX(l, s);
+        v.p.sx = v.p.tx;
+    }
+
+    /// Scrolls a screen along the column, then goes on to the next or the
+    /// previous one. Returns false at the end of the document.
+    fn columnStep(v: *Viewer, forward: bool) bool {
+        const l = v.doc() orelse return false;
+        const p = v.p;
+        const s = v.currentStop(l);
+        const r = stopRect(l, s);
+        const step = p.vh - 48;
+        if (if (forward) r.y + r.h > p.ty + p.vh + 4 else r.y < p.ty - 4) {
+            v.fitStop(s);
+            v.scrollTo(p.tx, if (forward) p.ty + step else @max(p.ty - step, stopRect(l, s).y - 12), true);
+            return true;
+        }
+        const to = v.neighbour(l, s, forward) orelse return false;
+        v.fitStop(to);
+        const q = stopRect(l, to);
+        const top = q.y - 12;
+        v.scrollTo(p.tx, if (forward) top else @max(top, q.y + q.h + 12 - p.vh), false);
+        return true;
+    }
+
+    /// The part read after or before `s`, on the same page or the next one.
+    fn neighbour(v: *Viewer, l: *Loaded, s: Stop, forward: bool) ?Stop {
+        var i = s.page;
+        var all = v.pageStops(l, i);
+        defer v.gpa.free(all);
+        var k = s.idx;
+        if (forward and k + 1 < all.len) {
+            k += 1;
+        } else if (!forward and k > 0 and k <= all.len) {
+            k -= 1;
+        } else {
+            if (if (forward) i + 1 >= l.lay.sizes.len else i == 0) return null;
+            i = if (forward) i + 1 else i - 1;
+            v.gpa.free(all);
+            all = v.pageStops(l, i);
+            k = if (forward) 0 else all.len -| 1;
+        }
+        return if (k < all.len) .{ .page = i, .idx = k, .rect = all[k] } else wholePage(l, i);
+    }
+
+    fn scrollScreens(v: *Viewer, forward: bool, n: u32) void {
+        if (v.p.zoom_mode == .fit_column) {
+            var i: u32 = 0;
+            while (i < n and v.columnStep(forward)) i += 1;
+            return;
+        }
+        const d = (v.p.vh - 48) * @as(f64, @floatFromInt(n));
+        v.scrollBy(0, if (forward) d else -d, true);
     }
 
     fn queueDraw(v: *Viewer) void {
@@ -1716,8 +1889,8 @@ pub const Viewer = struct {
             .scroll_right => v.scrollBy(v.cfg.settings.scroll_step * nf, 0, true),
             .half_down => v.scrollBy(0, v.p.vh / 2 * nf, true),
             .half_up => v.scrollBy(0, -v.p.vh / 2 * nf, true),
-            .screen_down => v.scrollBy(0, (v.p.vh - 48) * nf, true),
-            .screen_up => v.scrollBy(0, -(v.p.vh - 48) * nf, true),
+            .screen_down => v.scrollScreens(true, n),
+            .screen_up => v.scrollScreens(false, n),
             .next_page => v.gotoPage(v.currentPage() + n, null, false),
             .prev_page => {
                 const l = v.doc() orelse return;
@@ -1740,6 +1913,7 @@ pub const Viewer = struct {
             .zoom_reset => v.setZoom(100),
             .fit_width => v.setFit(.fit_width),
             .fit_page => v.setFit(.fit_page),
+            .fit_column => v.setFitColumn(),
             .search => v.beginLine(.search),
             .command => v.beginLine(.command),
             .search_next => v.nextMatch(true, n),
@@ -1961,6 +2135,7 @@ pub const Viewer = struct {
             .zoom => |z| v.setZoom(z),
             .fit_width => v.setFit(.fit_width),
             .fit_page => v.setFit(.fit_page),
+            .fit_column => v.setFitColumn(),
             .recolor => v.dark = !v.dark,
             .help => v.mode = .help,
             .outline => v.openOutline(),
@@ -2465,6 +2640,9 @@ pub const Viewer = struct {
         switch (t) {
             .page => |p| {
                 v.pushJump();
+                if (v.p.zoom_mode == .fit_column) if (p.top) |y| if (v.doc()) |l| {
+                    v.fitStop(v.stopNear(l, @min(p.index, l.lay.sizes.len - 1), p.left, y));
+                };
                 v.gotoPage(p.index, p.top, false);
             },
             .uri => |u| {
@@ -4567,7 +4745,7 @@ pub const Viewer = struct {
         .{ "A", "annotations: e edit, m move" },
         .{ "D", "draw: pen, line, arrow, shapes" },
         .{ "+  -  z", "zoom in / out / 100%" },
-        .{ "s  a", "fit width / fit page" },
+        .{ "s  a  c", "fit width / page / column" },
         .{ "/", "search (smart case)" },
         .{ "n  N", "next / previous match" },
         .{ "i  ^r", "dark pages" },
@@ -4749,6 +4927,7 @@ pub const Viewer = struct {
             const zoom_word: []const u8 = switch (v.p.zoom_mode) {
                 .fit_width => "  fit width",
                 .fit_page => "  fit page",
+                .fit_column => "  fit column",
                 .custom => "",
             };
             const z = std.fmt.bufPrint(&buf, "{d:.0}%{s}", .{ v.p.zoom_pct, zoom_word }) catch "";

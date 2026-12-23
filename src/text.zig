@@ -12,7 +12,12 @@ pub const Char = struct { rect: Rect, cp: u21 };
 pub const Line = struct { start: usize, end: usize, rect: Rect };
 
 /// Lines `start..end` (end exclusive), such as a column, and the space they have.
-pub const Area = struct { start: usize, end: usize, rect: Rect };
+pub const Area = struct {
+    start: usize,
+    end: usize,
+    rect: Rect,
+    part: enum { column, across, rotated } = .column,
+};
 
 pub fn isSpace(cp: u21) bool {
     return cp == ' ' or cp == '\n' or cp == '\r' or cp == '\t' or cp == 0xa0;
