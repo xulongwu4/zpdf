@@ -883,14 +883,14 @@ pub const Viewer = struct {
         const path = v.gpa.dupeSentinel(u8, old.doc.path, 0) catch return;
         defer v.gpa.free(path);
         const b = v.loadBuffer(path.ptr) orelse return;
-        if (old.pos) |p| if (p.page < b.doc.pages.len) {
-            b.pos = p;
-        };
+        const n = b.doc.pages.len;
+        if (old.pos) |p| b.pos = p.within(n);
         for (v.panes.items) |q| {
             const ql = if (q.loaded) |*x| x else continue;
             if (ql.buf != old) continue;
-            const anchor = ql.lay.anchor(q.sy);
-            if (v.attach(q, b)) q.pending_anchor = anchor;
+            // A pane that was never shown has no layout to read a position from.
+            const anchor = if (ql.lay.total_h > 0) ql.lay.anchor(q.sy) else q.pending_anchor;
+            if (v.attach(q, b)) q.pending_anchor = if (anchor) |a| a.within(n) else null;
         }
         if (b.refs == 0) b.destroy(v.gpa);
         v.resetMode();

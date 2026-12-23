@@ -15,7 +15,15 @@ pub const Rect = struct {
 };
 
 /// A position inside the document that survives zoom changes.
-pub const Anchor = struct { page: usize, offset_pt: f64 };
+pub const Anchor = struct {
+    page: usize,
+    offset_pt: f64,
+
+    /// The top of the last page when the document has become too short.
+    pub fn within(self: Anchor, pages: usize) Anchor {
+        return if (self.page < pages) self else .{ .page = pages -| 1, .offset_pt = 0 };
+    }
+};
 
 /// Gap between pages and padding around the document, in pixels.
 pub const gap: f64 = 16;
@@ -173,6 +181,12 @@ pub fn previewContains(link: Rect, card: ?Rect, x: f64, y: f64) bool {
 }
 
 const t = std.testing;
+
+test "an anchor past the last page moves to the last page" {
+    const a: Anchor = .{ .page = 11, .offset_pt = 300 };
+    try t.expectEqual(Anchor{ .page = 2, .offset_pt = 0 }, a.within(3));
+    try t.expectEqual(a, a.within(12));
+}
 
 test "link preview inherits pane zoom and clamps both axes" {
     const page: Size = .{ .w = 600, .h = 800 };
