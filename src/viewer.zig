@@ -10,6 +10,7 @@ const docmod = @import("document.zig");
 const inkgeo = @import("ink.zig");
 const recolor = @import("recolor.zig");
 const pagetext = @import("text.zig");
+const columns = @import("columns.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const notes = @import("notes.zig");
@@ -2478,8 +2479,11 @@ pub const Viewer = struct {
     // ── text selection (visual mode) ────────────────────────────────────
 
     fn pageText(v: *Viewer, l: *Loaded, i: usize) ?*pagetext.PageText {
-        _ = v;
-        if (l.buf.texts[i] == null) l.buf.texts[i] = l.buf.doc.pageText(i) catch return null;
+        if (l.buf.texts[i] == null) {
+            var pt = l.buf.doc.pageText(i) catch return null;
+            defer pt.deinit(v.gpa);
+            l.buf.texts[i] = columns.readingOrder(v.gpa, pt) catch return null;
+        }
         return &l.buf.texts[i].?;
     }
 

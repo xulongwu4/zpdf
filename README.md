@@ -149,6 +149,7 @@ copy them to the new file.
 In visual mode, move the cursor with `h` `j` `k` `l` `w` `b` `e` `0` `$` `gg` `G` (counts work).
 `o` swaps the cursor and the anchor. `;` labels every word on the selection's page;
 typing a label moves the cursor there (to the end of the word when it lies after the anchor). Press `;` in normal mode to start a selection the same way.
+On a page with several columns, a selection goes down one column and then on to the top of the next.
 Then:
 
 | Keys | Action |
@@ -361,6 +362,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/djvu.zig` | djvulibre wrapper: DjVu page sizes, rendering, hidden text, outline |
 | `src/pdfgen.zig` | blank PDF whose pages hold a DjVu document's annotations |
 | `src/text.zig` | page text model: cursor motions and selection rectangles |
+| `src/columns.zig` | reading order of pages with several columns |
 | `src/layout.zig` | page layout and zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |

@@ -11,7 +11,10 @@ pub const Char = struct { rect: Rect, cp: u21 };
 /// Chars `start..end` (end exclusive) and the box around their glyphs.
 pub const Line = struct { start: usize, end: usize, rect: Rect };
 
-fn isSpace(cp: u21) bool {
+/// Lines `start..end` (end exclusive), such as a column, and the space they have.
+pub const Area = struct { start: usize, end: usize, rect: Rect };
+
+pub fn isSpace(cp: u21) bool {
     return cp == ' ' or cp == '\n' or cp == '\r' or cp == '\t' or cp == 0xa0;
 }
 
@@ -33,7 +36,7 @@ pub fn separate(a: *Rect, b: *Rect) void {
     down.h = down_bottom - mid;
 }
 
-fn unite(a: ?Rect, b: Rect) Rect {
+pub fn unite(a: ?Rect, b: Rect) Rect {
     const r = a orelse return b;
     const x = @min(r.x, b.x);
     const y = @min(r.y, b.y);
@@ -72,6 +75,8 @@ pub const PageText = struct {
     chars: []Char,
     lines: []Line,
     line_of: []u32,
+    /// Set by columns.zig; empty when the columns are not known.
+    areas: []Area = &.{},
 
     /// Takes ownership of `chars`, which must come from `gpa`.
     pub fn init(gpa: std.mem.Allocator, chars: []Char) !PageText {
@@ -106,6 +111,7 @@ pub const PageText = struct {
         gpa.free(self.chars);
         gpa.free(self.lines);
         gpa.free(self.line_of);
+        gpa.free(self.areas);
     }
 
     const Neighbor = struct {
@@ -282,20 +288,26 @@ pub const PageText = struct {
     /// The char nearest to the point (x, y), or null on an empty page.
     pub fn nearest(self: PageText, x: f64, y: f64) ?usize {
         if (self.lines.len == 0) return null;
+        // The column first, or a line in the next one could be nearer.
+        const area = if (self.areas.len > 0) self.areas[nearestBox(Area, self.areas, x, y)] else Area{ .start = 0, .end = self.lines.len, .rect = undefined };
+        return self.closestInLine(area.start + nearestBox(Line, self.lines[area.start..area.end], x, y), x);
+    }
+
+    fn nearestBox(comptime T: type, items: []const T, x: f64, y: f64) usize {
         var best: usize = 0;
         var best_d = std.math.inf(f64);
-        for (self.lines, 0..) |ln, li| {
-            const r = ln.rect;
+        for (items, 0..) |item, i| {
+            const r = item.rect;
             const dy = if (y < r.y) r.y - y else if (y > r.y + r.h) y - r.y - r.h else 0;
             const dx = if (x < r.x) r.x - x else if (x > r.x + r.w) x - r.x - r.w else 0;
             // Vertical distance dominates so the pointer's own line wins.
             const d = dy * 1000 + dx;
             if (d < best_d) {
-                best = li;
+                best = i;
                 best_d = d;
             }
         }
-        return self.closestInLine(best, x);
+        return best;
     }
 
     /// First char of the first line whose bottom edge is below `y`.
