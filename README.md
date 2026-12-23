@@ -118,6 +118,16 @@ A split without a path shows the same document at the same position.
 The mouse also works: click a pane to focus it, click a tab to select it, and scroll
 the pane under the pointer.
 
+## Reading position
+
+zpdf opens a document where you last scrolled to in it. With several panes on one document, the
+last pane you scrolled counts.
+
+The position is saved within 5 seconds of scrolling and when the document closes, in
+`$XDG_STATE_HOME/zpdf/positions/` (usually `~/.local/state/zpdf/positions/`). Like the annotation
+store, the file is named after the hash of the document's contents. `:w` keeps the position. If
+another program changes the document, it opens at the top. Zoom and horizontal scroll are not saved.
+
 ## Bookmarks
 
 A bookmark is a named position in a document: the page and how far the view is scrolled into it.
@@ -234,6 +244,15 @@ DjVu files open like PDFs: pages, text selection, search, outline, thumbnails an
 kinds work. zpdf cannot write annotations into a DjVu file, so they stay in the store and `:w`
 reports an error. Links inside DjVu pages are not supported.
 
+### Exporting notes
+
+`:export` writes the highlighted text and your comments to a Markdown file, with a heading for each
+page. For `paper.pdf` the file is `paper-notes.md` in the same folder; `:export PATH` chooses
+another name. `:export!` replaces an existing file.
+
+Annotations that were already in the PDF are included. Those without text, such as drawings, are
+left out. On a page with two columns, notes are ordered from top to bottom across both columns.
+
 ## Configuration
 
 zpdf reads `$XDG_CONFIG_HOME/zpdf/zpdfrc` (usually `~/.config/zpdf/zpdfrc`) at startup. The file
@@ -312,7 +331,7 @@ with mapped keys. `gg`, `gt`, `gT` and the `^w` keys cannot be remapped.
 
 ## Commands (`:`)
 
-Press `Tab` on the command line to complete the word before the cursor: command names, `:set` options and their values, `:map` actions, and paths after `:open`, `:tabnew`, `:sp`, `:vs` and `:w` (directories, PDF and DjVu files). The first `Tab` fills in the part all matches share; further presses cycle through the matches, which are listed above the status bar. `Shift+Tab` cycles backwards.
+Press `Tab` on the command line to complete the word before the cursor: command names, `:set` options and their values, `:map` actions, and paths after `:open`, `:tabnew`, `:sp`, `:vs`, `:w` and `:export` (directories, PDF and DjVu files). The first `Tab` fills in the part all matches share; further presses cycle through the matches, which are listed above the status bar. `Shift+Tab` cycles backwards.
 
 | Command | Action |
 |---|---|
@@ -323,6 +342,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
 | `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane) |
+| `:export [path]` | write highlighted text and comments to a Markdown file |
 | `:q`, `:q!` | close the pane; quits after the last one |
 | `:qa`, `:qa!` | quit |
 | `:sp [path]`, `:vs [path]` | split, optionally opening another file |
@@ -348,7 +368,8 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/thumbs.zig` | thumbnail grid geometry and keyboard movement |
 | `src/thumbnailer.zig` | `--thumbnail` mode for file managers |
 | `src/ink.zig` | drawing geometry: stroke smoothing, pressure widths, arrows, hit tests |
-| `src/store.zig` | annotation and bookmark store: JSON format, content hash, file paths |
+| `src/store.zig` | annotation, bookmark and reading position store: JSON format, content hash, file paths |
+| `src/notes.zig` | Markdown export of annotations |
 | `src/bookmarks.zig` | bookmark list: set, find, remove, sorted by position |
 | `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |

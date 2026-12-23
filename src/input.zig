@@ -306,6 +306,8 @@ pub const Command = union(enum) {
     /// Target path; empty means the open document.
     write: []const u8,
     write_quit,
+    /// Markdown file for the notes; an empty path means one next to the document.
+    export_notes: struct { path: []const u8, force: bool },
     open: struct { path: []const u8, force: bool = false },
     page: u32,
     zoom: f64,
@@ -363,6 +365,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "tablast", "tabl" })) return .{ .tab_next = std.math.maxInt(u32) };
     if (eq(name, &.{ "w", "write", "save" })) return .{ .write = arg };
     if (eq(name, &.{ "wq", "x" })) return .write_quit;
+    if (eq(name, &.{"export"})) return .{ .export_notes = .{ .path = arg, .force = force } };
     if (eq(name, &.{ "o", "open", "e", "edit" })) return if (arg.len > 0) .{ .open = .{ .path = arg, .force = force } } else .{ .reload = force };
     if (eq(name, &.{ "p", "page", "goto" })) {
         const n = std.fmt.parseInt(u32, arg, 10) catch return .unknown;
@@ -518,6 +521,8 @@ test "commands" {
     try t.expectEqualStrings("", parseCommand("w").write);
     try t.expectEqualStrings("/tmp/x.pdf", parseCommand("w /tmp/x.pdf").write);
     try t.expectEqual(Command.write_quit, parseCommand("wq"));
+    try t.expectEqualStrings("my notes.md", parseCommand("export my notes.md").export_notes.path);
+    try t.expectEqual(true, parseCommand("export!").export_notes.force);
     try t.expectEqual(Command{ .reload = true }, parseCommand("e!"));
     try t.expectEqual(true, parseCommand("open! /tmp/a.pdf").open.force);
     try t.expectEqual(Command.annots, parseCommand("annots"));

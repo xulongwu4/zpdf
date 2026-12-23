@@ -7,15 +7,14 @@ const config = @import("config.zig");
 
 /// Canonical command names; aliases still run when typed.
 pub const commands = [_][]const u8{
-    "annots",     "bdelete", "bjump",   "bmark",       "bmarks", "close",    "edit",     "fit",
-    "fullscreen", "help",    "map",     "only",        "open",   "outline",  "page",     "qall",
-    "quit",       "recolor", "reload",  "set",         "split",  "tabclose", "tabfirst", "tablast",
-    "tabnew",     "tabnext", "tabonly", "tabprevious", "unmap",  "vsplit",   "wq",       "write",
-    "zoom",
+    "annots",     "bdelete",     "bjump", "bmark",  "bmarks",   "close",    "edit",    "export", "fit",
+    "fullscreen", "help",        "map",   "only",   "open",     "outline",  "page",    "qall",   "quit",
+    "recolor",    "reload",      "set",   "split",  "tabclose", "tabfirst", "tablast", "tabnew", "tabnext",
+    "tabonly",    "tabprevious", "unmap", "vsplit", "wq",       "write",    "zoom",
 };
 
 /// Commands whose argument is a file name.
-const path_commands = [_][]const u8{ "o", "open", "e", "edit", "tabnew", "tabe", "tabedit", "sp", "split", "vs", "vsp", "vsplit", "w", "write", "save" };
+const path_commands = [_][]const u8{ "o", "open", "e", "edit", "tabnew", "tabe", "tabedit", "sp", "split", "vs", "vsp", "vsplit", "w", "write", "save", "export" };
 /// Commands whose argument is the name of a bookmark.
 const bookmark_commands = [_][]const u8{ "bjump", "bdelete", "bdel" };
 const set_commands = [_][]const u8{ "set", "se" };
@@ -221,6 +220,7 @@ test "file names keep blanks" {
     try t.expectEqualStrings("~/My Docs/a", ctx.word);
     try t.expectEqual(@as(usize, 6), ctx.start);
     try t.expect(context("tabnew ").source == .path);
+    try t.expect(context("export ").source == .path);
 }
 
 test "bookmark names keep blanks" {

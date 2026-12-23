@@ -12,6 +12,7 @@ const recolor = @import("recolor.zig");
 const pagetext = @import("text.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
+const notes = @import("notes.zig");
 const bmarks = @import("bookmarks.zig");
 const Jumps = @import("jumps.zig").Jumps;
 const thumbs = @import("thumbs.zig");
@@ -171,6 +172,9 @@ const Buffer = struct {
     stored: std.ArrayList(Stored) = .empty,
     /// Kept in the store only: `:w` does not write them into the file.
     bookmarks: bmarks.List = .empty,
+    /// Top of the view that scrolled last, and what the position file holds.
+    pos: ?L.Anchor = null,
+    pos_saved: ?L.Anchor = null,
     /// Page thumbnails, shared by the grid and the strip.
     thumbs: []?Cached = &.{},
     /// Height of a thumbnail box for this document's page shapes.
@@ -202,7 +206,49 @@ const Buffer = struct {
         self.stored.clearAndFree(gpa);
     }
 
+    fn posPath(self: *Buffer, buf: []u8) ?[:0]u8 {
+        const hex = if (self.hash) |*h| h else return null;
+        return store.positionPath(buf, std.mem.span(c.g_get_user_state_dir()), hex) catch null;
+    }
+
+    fn loadPos(self: *Buffer, gpa: std.mem.Allocator) void {
+        var pbuf: [4096]u8 = undefined;
+        const path = self.posPath(&pbuf) orelse return;
+        var raw: [*c]u8 = null;
+        var len: c.gsize = 0;
+        if (c.g_file_get_contents(path.ptr, &raw, &len, null) == 0) return;
+        defer c.g_free(raw);
+        const p = store.decodePosition(gpa, raw[0..len], self.doc.pages.len) orelse return;
+        self.pos = .{ .page = p.page, .offset_pt = p.offset };
+        self.pos_saved = self.pos;
+    }
+
+    fn removePos(self: *Buffer) void {
+        self.pos_saved = null;
+        var pbuf: [4096]u8 = undefined;
+        const path = self.posPath(&pbuf) orelse return;
+        const f = c.g_file_new_for_path(path.ptr);
+        defer c.g_object_unref(f);
+        _ = c.g_file_delete(f, null, null);
+    }
+
+    /// Losing a position is no reason to interrupt, so failures are only logged.
+    fn savePos(self: *Buffer) void {
+        const p = self.pos orelse return;
+        if (std.meta.eql(self.pos, self.pos_saved)) return;
+        var pbuf: [4096]u8 = undefined;
+        const dir = store.positionDir(&pbuf, std.mem.span(c.g_get_user_state_dir())) catch return;
+        _ = c.g_mkdir_with_parents(dir.ptr, 0o700);
+        const path = self.posPath(&pbuf) orelse return;
+        var tbuf: [128]u8 = undefined;
+        const text = store.encodePosition(&tbuf, .{ .page = @intCast(p.page), .offset = p.offset_pt }) catch return;
+        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), null) == 0)
+            return std.log.warn("cannot save the reading position to {s}", .{path});
+        self.pos_saved = self.pos;
+    }
+
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
+        self.savePos();
         self.clearStored(gpa);
         bmarks.deinit(&self.bookmarks, gpa);
         for (self.thumbs) |e| if (e) |x| x.free();
@@ -309,6 +355,8 @@ pub const Viewer = struct {
     tick_id: c_uint = 0,
     last_frame: i64 = 0,
     idle_id: c_uint = 0,
+    /// Pending save of reading positions.
+    pos_timer: c_uint = 0,
     drag_x: f64 = 0,
     drag_y: f64 = 0,
 
@@ -620,6 +668,7 @@ pub const Viewer = struct {
 
     pub fn destroy(v: *Viewer) void {
         if (v.idle_id != 0) _ = c.g_source_remove(v.idle_id);
+        if (v.pos_timer != 0) _ = c.g_source_remove(v.pos_timer);
         v.clearPreview();
         v.clearLinks();
         for (v.tabs.items) |t| {
@@ -660,6 +709,7 @@ pub const Viewer = struct {
     fn openInto(v: *Viewer, p: *Pane, path: [*:0]const u8) bool {
         const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path) orelse return false;
         if (v.attach(p, b)) {
+            p.pending_anchor = b.pos;
             addRecent(b);
             return true;
         }
@@ -707,6 +757,7 @@ pub const Viewer = struct {
         @memset(thumb_cache, null);
         b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
         v.loadStore(b);
+        b.loadPos(v.gpa);
         return b;
     }
 
@@ -832,6 +883,9 @@ pub const Viewer = struct {
         const path = v.gpa.dupeSentinel(u8, old.doc.path, 0) catch return;
         defer v.gpa.free(path);
         const b = v.loadBuffer(path.ptr) orelse return;
+        if (old.pos) |p| if (p.page < b.doc.pages.len) {
+            b.pos = p;
+        };
         for (v.panes.items) |q| {
             const ql = if (q.loaded) |*x| x else continue;
             if (ql.buf != old) continue;
@@ -1306,6 +1360,10 @@ pub const Viewer = struct {
         const m = v.maxScroll();
         v.p.tx = std.math.clamp(x, 0, m[0]);
         v.p.ty = std.math.clamp(y, 0, m[1]);
+        if (v.doc()) |l| if (l.lay.total_h > 0) {
+            l.buf.pos = l.lay.anchor(v.p.ty);
+            if (v.pos_timer == 0) v.pos_timer = c.g_timeout_add_seconds(5, &onSavePos, v);
+        };
         // Long jumps are instant; easing across many pages only blurs.
         if (animate and v.cfg.settings.smooth_scroll and @abs(v.p.ty - v.p.sy) < v.p.vh * 2) {
             if (v.tick_id == 0) {
@@ -1867,6 +1925,7 @@ pub const Viewer = struct {
             .quit => |force| v.closePane(force, ":q again"),
             .quit_all => |force| v.quitAll(force),
             .write => |p| _ = v.write(p),
+            .export_notes => |e| v.exportNotes(e.path, e.force),
             .write_quit => if (v.write("")) v.closePane(true, ""),
             .open => |o| {
                 if (!v.allowDiscard(v.openLoses(), o.force, ":open! <path>")) return;
@@ -1947,12 +2006,15 @@ pub const Viewer = struct {
         if (std.mem.eql(u8, target, l.buf.doc.path)) {
             // The stored annotations are now part of the file, whose content
             // (and so its store key) changed: retire the old entry. Bookmarks
-            // are not in the file, so they move to the new key.
+            // and the reading position are not in the file, so they move to
+            // the new key.
             const b = l.buf;
             b.dirty = false;
             b.clearStored(v.gpa);
             removeStore(b);
+            b.removePos();
             b.hash = hashFile(b.doc.path.ptr);
+            b.savePos();
             if (b.bookmarks.items.len > 0) v.saveStore(b);
         }
         v.toast("Saved {s}", .{std.fs.path.basename(target)});
@@ -2549,6 +2611,40 @@ pub const Viewer = struct {
     }
 
     // ── annotations ─────────────────────────────────────────────────────
+
+    /// Writes the annotations with text to a Markdown file.
+    fn exportNotes(v: *Viewer, to: []const u8, force: bool) void {
+        const l = v.doc() orelse return;
+        const b = l.buf;
+        var arena: std.heap.ArenaAllocator = .init(v.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var pbuf: [4096]u8 = undefined;
+        const path = (if (to.len > 0) expandPath(to, &pbuf) else blk: {
+            const stem = b.doc.path[0 .. b.doc.path.len - std.fs.path.extension(b.doc.path).len];
+            break :blk std.fmt.bufPrintSentinel(&pbuf, "{s}-notes.md", .{stem}, 0) catch null;
+        }) orelse return v.toast("Path too long", .{});
+        if (isDocName(path)) return v.toast("Notes are Markdown; choose a name such as notes.md", .{});
+        if (!force and c.g_file_test(path.ptr, c.G_FILE_TEST_EXISTS) != 0)
+            return v.toast("{s} exists; use :export! to replace it", .{std.fs.path.basename(path)});
+        var items: std.ArrayList(notes.Item) = .empty;
+        for (0..b.annots.len) |i| for (bufAnnots(b, i)) |an| {
+            if (an.hidden or (an.text.len == 0 and an.contents.len == 0)) continue;
+            items.append(a, .{ .page = i, .kind = an.kind.label(), .quote = an.text, .comment = an.contents }) catch
+                return v.toast("Out of memory", .{});
+        };
+        if (items.items.len == 0) return v.toast("No notes to export", .{});
+        var out: std.ArrayList(u8) = .empty;
+        notes.write(a, &out, b.doc.title, b.doc.path, items.items) catch return v.toast("Out of memory", .{});
+        var gerr: [*c]c.GError = null;
+        if (c.g_file_set_contents(path.ptr, out.items.ptr, @intCast(out.items.len), &gerr) == 0) {
+            const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
+            v.toast("Export failed: {s}", .{msg});
+            if (gerr) |e| c.g_error_free(e);
+            return;
+        }
+        v.toast("{d} note{s} exported to {s}", .{ items.items.len, if (items.items.len == 1) "" else "s", std.fs.path.basename(path) });
+    }
 
     fn pageAnnots(v: *Viewer, l: *Loaded, i: usize) []docmod.Annot {
         _ = v;
@@ -4520,7 +4616,7 @@ pub const Viewer = struct {
             _ = drawText(cr, row[0], v.f_mono, x, y, theme.accent, 1, kw - 12);
             _ = drawText(cr, row[1], v.f_ui, x + kw, y, theme.fg, 0.85, col_w - kw - 4);
         }
-        const foot = ":w [path]   :open <path>   :tabnew [path]   :vs|:sp [path]   :zoom <pct>   :qa!";
+        const foot = ":w [path]   :export [path]   :open <path>   :tabnew [path]   :vs|:sp [path]   :zoom <pct>   :qa!";
         _ = drawText(cr, foot, v.f_mono, x0 + 28, y0 + ch - 30, theme.muted, 1, cw - 56);
     }
 
@@ -5499,6 +5595,13 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     v.p = saved;
     if (v.renderThumb()) return 1;
     v.idle_id = 0;
+    return 0;
+}
+
+fn onSavePos(data: c.gpointer) callconv(.c) c.gboolean {
+    const v = from(data);
+    v.pos_timer = 0;
+    for (v.panes.items) |q| if (q.loaded) |l| l.buf.savePos();
     return 0;
 }
 

@@ -60,6 +60,32 @@ pub fn filePath(buf: []u8, data_dir: []const u8, hex: []const u8) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/zpdf/annotations/{s}.json", .{ data_dir, hex }, 0);
 }
 
+/// Where reading a document stopped: the top of the view, in points below the
+/// top of `page` (0-based).
+pub const Position = struct { page: u32, offset: f64 };
+
+/// `{state_dir}/zpdf/positions`. Positions have their own files so that saving
+/// one never rewrites annotations.
+pub fn positionDir(buf: []u8, state_dir: []const u8) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/zpdf/positions", .{state_dir}, 0);
+}
+
+/// `{state_dir}/zpdf/positions/{hex}.json`.
+pub fn positionPath(buf: []u8, state_dir: []const u8, hex: []const u8) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/zpdf/positions/{s}.json", .{ state_dir, hex }, 0);
+}
+
+pub fn encodePosition(buf: []u8, p: Position) ![]u8 {
+    return std.fmt.bufPrint(buf, "{{\"page\":{d},\"offset\":{d:.2}}}\n", .{ p.page, p.offset });
+}
+
+/// Null when `text` is damaged or does not fit a document of `pages` pages.
+pub fn decodePosition(gpa: std.mem.Allocator, text: []const u8, pages: usize) ?Position {
+    const p = std.json.parseFromSlice(Position, gpa, text, .{ .ignore_unknown_fields = true }) catch return null;
+    defer p.deinit();
+    return if (p.value.page < pages and std.math.isFinite(p.value.offset)) p.value else null;
+}
+
 pub fn encode(gpa: std.mem.Allocator, f: File) ![]u8 {
     return std.json.Stringify.valueAlloc(gpa, f, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
 }
@@ -142,6 +168,16 @@ test "bookmarks round trip" {
     try t.expectEqual(@as(f64, -3.5), p.value.bookmarks[0].offset);
     try t.expectEqualStrings("chapter \"2\"", p.value.bookmarks[1].name);
     try t.expectEqual(@as(u32, 41), p.value.bookmarks[1].page);
+}
+
+test "position round trip" {
+    var buf: [128]u8 = undefined;
+    const text = try encodePosition(&buf, .{ .page = 11, .offset = -230.5 });
+    const p = decodePosition(t.allocator, text, 12).?;
+    try t.expectEqual(@as(u32, 11), p.page);
+    try t.expectEqual(@as(f64, -230.5), p.offset);
+    try t.expectEqual(@as(?Position, null), decodePosition(t.allocator, text, 11));
+    try t.expectEqual(@as(?Position, null), decodePosition(t.allocator, "{\"page\":", 12));
 }
 
 test "defaults and unknown fields" {
