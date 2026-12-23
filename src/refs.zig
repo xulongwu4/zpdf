@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const text = @import("text.zig");
+const notes = @import("notes.zig");
 const Rect = @import("layout.zig").Rect;
 const PageText = text.PageText;
 const Char = text.Char;
@@ -27,6 +28,8 @@ pub const Place = struct {
     score: u8,
     /// For a citation: the number is in brackets.
     brackets: bool = false,
+    /// The caption of a figure or a table without its label, in Index.captions.
+    caption: struct { start: usize = 0, end: usize = 0 } = .{},
 };
 
 const words = [_]struct { []const u8, Kind }{
@@ -171,12 +174,14 @@ fn labelFrom(cs: []const Char) Label {
 /// The places in a document, collected page by page in order.
 pub const Index = struct {
     places: std.ArrayList(Place) = .empty,
+    captions: std.ArrayList(u8) = .empty,
     /// The number of pages read so far.
     pages: usize = 0,
     in_bibliography: bool = false,
 
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         self.places.deinit(gpa);
+        self.captions.deinit(gpa);
     }
 
     /// Adds the places on the next page.
@@ -209,11 +214,94 @@ pub const Index = struct {
                     var p = found;
                     p.page = page;
                     p.left = left;
+                    if (p.kind == .figure or p.kind == .table) {
+                        p.caption.start = self.captions.items.len;
+                        try self.addCaption(gpa, pt, li, start);
+                        p.caption.end = self.captions.items.len;
+                    }
                     try self.places.append(gpa, p);
                 }
                 start = k;
             }
         }
+    }
+
+    /// Keeps the start of the caption whose label is at `start` in line `li`.
+    fn addCaption(self: *Index, gpa: std.mem.Allocator, pt: PageText, li: usize, start: usize) !void {
+        const w = word(pt.chars, start) orelse return;
+        const l = labelOf(pt.chars, w.end, w.kind) orelse return;
+        var from = l.end;
+        while (from < pt.lines[li].end and (text.isSpace(pt.chars[from].cp) or dash(pt.chars[from].cp) or
+            std.mem.indexOfScalar(u21, &.{ ':', '|', '.' }, pt.chars[from].cp) != null)) from += 1;
+
+        var buf: [240]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        var last = pt.lines[li];
+        var next = li + 1;
+        // The caption of a figure next to this one can be on the same line.
+        var to = for (from..last.end) |k| {
+            if (k > from and text.isSpace(pt.chars[k - 1].cp) and upper(pt.chars[k].cp) and gapBefore(pt, k) >= last.rect.h and word(pt.chars[0..last.end], k) != null) break k;
+        } else last.end;
+        const alone = to == last.end;
+        // Until the buffer is full.
+        full: while (true) {
+            for (pt.chars[from..to]) |ch| {
+                const cp = if (text.isSpace(ch.cp)) ' ' else ch.cp;
+                if (cp == ' ' and (out.end == 0 or buf[out.end - 1] == ' ')) continue;
+                if (buf.len - out.end < 4) break :full;
+                out.print("{u}", .{cp}) catch break :full;
+            }
+            if (!alone or next == pt.lines.len) break;
+            var ln = pt.lines[next];
+            const space = ln.rect.x - last.rect.x - last.rect.w;
+            if (@abs(ln.rect.y - last.rect.y) < 0.5 * last.rect.h) {
+                // The rest of a line that was split at a wide space.
+                if (space < 0 or space > 3 * last.rect.h or !sameArea(pt, next) or word(pt.chars[0..ln.end], ln.start) != null) break;
+                ln.rect.w += ln.rect.x - last.rect.x;
+                ln.rect.x = last.rect.x;
+            } else {
+                const gap = ln.rect.y - last.rect.y - last.rect.h;
+                if (ln.rect.y <= last.rect.y or gap > 0.75 * last.rect.h) break;
+                if (space >= 0 or ln.rect.x + ln.rect.w <= last.rect.x) break;
+            }
+            if (out.end > 0 and buf[out.end - 1] != ' ') out.writeByte(' ') catch break;
+            from = ln.start;
+            to = ln.end;
+            last = ln;
+            next += 1;
+        }
+        const s = std.mem.trimEnd(u8, buf[0..out.end], " ");
+        var i: usize = 0;
+        while (i < s.len) {
+            if (notes.hyphenBreak(s, i)) |k| {
+                i = k;
+                continue;
+            }
+            try self.captions.append(gpa, s[i]);
+            i += 1;
+        }
+    }
+
+    /// The figures and tables in the order of the document. The caller frees it.
+    pub fn list(self: Index, gpa: std.mem.Allocator) ![]Place {
+        var out: std.ArrayList(Place) = .empty;
+        errdefer out.deinit(gpa);
+        for (self.places.items) |p| {
+            if (p.kind != .figure and p.kind != .table) continue;
+            const seen = for (out.items) |o| {
+                if (o.kind == p.kind and std.mem.eql(u8, &o.label, &p.label)) break true;
+            } else false;
+            if (!seen) try out.append(gpa, self.best(p.kind, p.label, 0).?);
+        }
+        std.mem.sort(Place, out.items, {}, before);
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn before(_: void, a: Place, b: Place) bool {
+        if (a.page != b.page) return a.page < b.page;
+        // Side by side on a page of two columns.
+        if (a.left != b.left and (a.left + a.rect.w <= b.left or b.left + b.rect.w <= a.left)) return a.left < b.left;
+        return a.rect.y < b.rect.y;
     }
 
     /// What the piece of a line from `start` to `end` is the place of.
@@ -222,7 +310,7 @@ pub const Index = struct {
         const cs = pt.chars[0..ln.end];
         var p: Place = .{ .kind = .citation, .label = undefined, .page = 0, .rect = box(pt, start, end), .left = 0, .score = 0 };
         if (word(cs, start)) |w| {
-            if (w.plural or w.kind == .equation) return null;
+            if (w.plural or w.kind == .equation or !upper(cs[start].cp)) return null;
             const l = labelOf(cs, w.end, w.kind) orelse return null;
             p.kind = w.kind;
             p.label = l.label;
@@ -238,6 +326,8 @@ pub const Index = struct {
                 else => 0,
             };
             if (gap) p.score += 1;
+            // A line in the document's own list of figures ends in "..... 12".
+            if (p.score > 1 and leaders(cs[l.end..@max(l.end, end)])) p.score = 1;
             return if (p.score > 0) p else null;
         }
         p.brackets = cs[start].cp == '[';
@@ -308,6 +398,33 @@ pub const Index = struct {
         }
     }
 };
+
+/// The space between the character at `i` and the one before it on its line.
+fn gapBefore(pt: PageText, i: usize) f64 {
+    var k = i;
+    while (k > 0 and text.isSpace(pt.chars[k - 1].cp)) k -= 1;
+    if (k == 0) return 0;
+    const r = pt.chars[k - 1].rect;
+    return pt.chars[i].rect.x - r.x - r.w;
+}
+
+/// Whether line `li` is in the same column as the one before it.
+fn sameArea(pt: PageText, li: usize) bool {
+    for (pt.areas) |a| if (li == a.start) return false;
+    return true;
+}
+
+/// Whether a line ends in a row of dots and a page number.
+fn leaders(cs: []const Char) bool {
+    var k = cs.len;
+    while (k > 0 and (digit(cs[k - 1].cp) or text.isSpace(cs[k - 1].cp))) k -= 1;
+    if (k == cs.len) return false;
+    var dots: usize = 0;
+    while (k > 0 and (cs[k - 1].cp == '.' or text.isSpace(cs[k - 1].cp))) : (k -= 1) {
+        if (cs[k - 1].cp == '.') dots += 1;
+    }
+    return dots >= 4;
+}
 
 fn value(l: Label) i32 {
     return std.fmt.parseInt(i32, std.mem.sliceTo(&l, 0), 10) catch 0;
@@ -434,6 +551,47 @@ test "a place is inside its column, not on the border" {
     try t.expectEqual(2, idx.places.items.len);
     try t.expectEqual(0, idx.places.items[0].left);
     try t.expectEqual(200, idx.places.items[1].left);
+}
+
+fn expectList(items: []const Item, expected: []const u8) !void {
+    var idx: Index = .{};
+    defer idx.deinit(t.allocator);
+    var pt = try testPage(items);
+    defer pt.deinit(t.allocator);
+    try idx.add(t.allocator, pt);
+    const found = try idx.list(t.allocator);
+    defer t.allocator.free(found);
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (found) |p| try w.print("{c}{s} {s}|", .{ @tagName(p.kind)[0], std.mem.sliceTo(&p.label, 0), idx.captions.items[p.caption.start..p.caption.end] });
+    try t.expectEqualStrings(expected, w.buffered());
+}
+
+test "list of figures and tables" {
+    // A caption goes on until a gap, and a mention does not count.
+    try expectList(&.{
+        .{ .s = "Figure 1. shows this", .y = 88 },
+        .{ .s = "Table IV: Many exam-", .y = 200 },
+        .{ .s = "ples of it.", .y = 212 },
+        .{ .s = "Other text", .y = 240 },
+        .{ .s = "Figure 1: Results", .y = 300 },
+    }, "tIV Many examples of it.|f1 Results|");
+    // Wide gaps, and two captions on a line.
+    try expectList(&.{.{ .s = "Figure \t11: \tWide \tgaps", .y = 100 }}, "f11 Wide gaps|");
+    try expectList(&.{
+        .{ .s = "Figure 5:", .y = 100 },
+        .{ .s = "A stretched line", .x = 65, .y = 100 },
+        .{ .s = "and the next", .y = 112 },
+    }, "f5 A stretched line and the next|");
+    try expectList(&.{.{ .s = "Figure 1: One \tFigure 2: Two", .y = 100 }}, "f1 One|f2 Two|");
+    // A label in a picture.
+    try expectList(&.{.{ .s = "table 0.68", .y = 100 }}, "");
+    // The document's own list of figures.
+    try expectList(&.{
+        .{ .s = "Figure 1: Results ........ 12", .y = 100 },
+        .{ .s = "Figure 1: Results", .x = 50, .y = 300 },
+        .{ .s = "of the test", .x = 50, .y = 312 },
+    }, "f1 Results of the test|");
 }
 
 test "places of references" {

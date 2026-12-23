@@ -56,6 +56,7 @@ pub const Action = enum {
     word_hints,
     visual,
     annots,
+    figures,
     bookmarks,
     /// The key after it names the mark (a-z): see `Result.mark`.
     set_mark,
@@ -233,6 +234,7 @@ pub const Parser = struct {
             ';' => .word_hints,
             'v' => .visual,
             'A' => .annots,
+            'L' => .figures,
             'B' => .bookmarks,
             'm' => .set_mark,
             '\'' => .goto_mark,
@@ -322,6 +324,7 @@ pub const Command = union(enum) {
     fullscreen,
     reload: bool,
     annots,
+    figures,
     /// The bookmark's name.
     bmark: []const u8,
     bdelete: []const u8,
@@ -395,6 +398,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "fs", "fullscreen" })) return .fullscreen;
     if (eq(name, &.{ "reload", "r" })) return .{ .reload = force };
     if (eq(name, &.{ "annots", "annotations", "notes" })) return .annots;
+    if (eq(name, &.{ "figures", "figs", "lof" })) return .figures;
     if (eq(name, &.{"bmark"})) return .{ .bmark = arg };
     if (eq(name, &.{ "bdelete", "bdel" })) return .{ .bdelete = arg };
     if (eq(name, &.{"bjump"})) return .{ .bjump = arg };
@@ -531,6 +535,7 @@ test "commands" {
     try t.expectEqual(Command{ .reload = true }, parseCommand("e!"));
     try t.expectEqual(true, parseCommand("open! /tmp/a.pdf").open.force);
     try t.expectEqual(Command.annots, parseCommand("annots"));
+    try t.expectEqual(Command.figures, parseCommand("figures"));
     try t.expectEqual(@as(u32, 12), parseCommand("12").page);
     try t.expectEqual(@as(u32, 3), parseCommand("page 3").page);
     try t.expectEqual(@as(f64, 150), parseCommand("zoom 150%").zoom);

@@ -44,6 +44,7 @@ zig build test                    # unit tests (these do not need GTK)
 | `v` | visual mode: select text (or drag with the mouse) |
 | `;` | label every word on screen; typing a label starts visual mode there |
 | `A` | annotation list |
+| `L` | list of figures and tables |
 | `D` | draw mode: pen, lines, arrows, rectangles, ellipses |
 | right click | add a sticky note at the pointer |
 | shift + right click | add free text at the pointer |
@@ -71,6 +72,14 @@ they refer to. They work like links: point at one to preview it, click it, or
 use `f` and `p`. Where the PDF has its own link, that one is used. References
 by author and year, superscript numbers and an equation number without `Eq.`
 are not found, and neither is anything in a scan without text.
+
+### Figures and tables
+
+`L` or `:figures` lists the figures and tables with their captions. `j` / `k` select one and show it on the page,
+Enter stays there (`^o` goes back) and Esc returns to where you were. The list comes from captions in the text that
+start with `Figure`, `Fig.`, `Table` or `Tab.` and a number, so it is empty for scans without text and for captions in
+other languages. In a very long document it can be incomplete at first; the count then ends in `…` until all pages
+are read.
 
 ### Column zoom
 
@@ -337,7 +346,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
 `zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `fit-column`, `search`, `search-next`, `search-prev`,
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
-`bookmarks`, `set-mark`, `goto-mark`,
+`figures`, `bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
 `jump-back`, `jump-forward`, `reload`, `open`, `recent`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
@@ -354,7 +363,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:42`, `:page 42` | go to page 42 |
 | `:open <path>`, `:open! <path>` | open in the current pane |
 | `:zoom 150`, `:zoom width`, `:fit page`, `:fit column` | zoom |
-| `:dark`, `:toc`, `:fs`, `:annots`, `:bmarks`, `:help` | toggles and panels |
+| `:dark`, `:toc`, `:fs`, `:annots`, `:figures`, `:bmarks`, `:help` | toggles and panels |
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
 | `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane) |

@@ -28,7 +28,7 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, bookmarks, recent, move, thumbs, draw };
+const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, figures, bookmarks, recent, move, thumbs, draw };
 
 /// Draw-mode tools.
 const Tool = enum {
@@ -444,6 +444,12 @@ pub const Viewer = struct {
     annot_sel: usize = 0,
     annot_top: usize = 0,
     annot_origin: f64 = 0,
+    /// The list of figures and tables, and whether all pages were read for it.
+    figures: []refs.Place = &.{},
+    fig_all: bool = false,
+    fig_sel: usize = 0,
+    fig_top: usize = 0,
+    fig_origin: L.Anchor = .{ .page = 0, .offset_pt = 0 },
     cursor: Cursor = .default,
     text_style: docmod.TextStyle = .{},
     /// Draw mode: tool, pen color and width (points), and shape fill.
@@ -700,6 +706,7 @@ pub const Viewer = struct {
         v.links.deinit(v.gpa);
         v.word_hints.deinit(v.gpa);
         v.annot_list.deinit(v.gpa);
+        v.gpa.free(v.figures);
         v.stroke.deinit(v.gpa);
         v.strokes.deinit(v.gpa);
         v.comp_arena.deinit();
@@ -1873,6 +1880,7 @@ pub const Viewer = struct {
             .outline => v.outlineKey(key),
             .visual => v.visualKey(key),
             .annots => v.annotsKey(key),
+            .figures => v.figuresKey(key),
             .bookmarks => v.bookmarksKey(key),
             .recent => v.recentKey(key),
             .move => v.moveKey(key),
@@ -1941,6 +1949,7 @@ pub const Viewer = struct {
             .word_hints => v.startWordHints(false),
             .visual => v.startVisual(),
             .annots => v.openAnnots(),
+            .figures => v.openFigures(),
             .bookmarks => v.openBookmarks(),
             .set_mark => v.setBookmark(&.{r.mark}),
             .goto_mark => if (r.mark == '\'') v.jumpSwap() else v.gotoBookmark(&.{r.mark}),
@@ -2139,6 +2148,7 @@ pub const Viewer = struct {
             .tab_next => |k| v.gotoTab(k),
             .tab_prev => |k| v.cycleTab(false, k),
             .annots => v.openAnnots(),
+            .figures => v.openFigures(),
             .bookmarks => v.openBookmarks(),
             .bmark => |name| v.setBookmark(name),
             .bdelete => |name| v.deleteBookmark(name),
@@ -2642,12 +2652,7 @@ pub const Viewer = struct {
             const p = l.buf.places.lookup(ref, i) orelse continue;
             // A caption is not a reference to itself.
             if (p.page == i and overlaps(p.rect, ref.rect)) continue;
-            out.append(v.gpa, .{ .page = i, .rect = ref.rect, .target = .{ .page = .{
-                .index = p.page,
-                .top = p.rect.y,
-                .left = p.left,
-                .above = p.kind == .figure,
-            } } }) catch return true;
+            out.append(v.gpa, .{ .page = i, .rect = ref.rect, .target = v.placeTarget(l, p) }) catch return true;
         }
         return true;
     }
@@ -2737,18 +2742,31 @@ pub const Viewer = struct {
         }
     }
 
+    fn placeTarget(v: *Viewer, l: *Loaded, p: refs.Place) docmod.Target {
+        // The caption of a table can be on either side of it.
+        const above = p.kind == .figure or (p.kind == .table and blk: {
+            const pt = v.pageText(l, p.page) orelse break :blk false;
+            const caption = pt.previewCaption(p.rect.y) orelse break :blk false;
+            break :blk caption.body_above;
+        });
+        return .{ .page = .{ .index = p.page, .top = p.rect.y, .left = p.left, .above = above } };
+    }
+
+    fn showPlace(v: *Viewer, p: @FieldType(docmod.Target, "page")) void {
+        const l = v.doc() orelse return;
+        if (v.p.zoom_mode == .fit_column) if (p.top) |y| {
+            v.fitStop(v.stopNear(l, @min(p.index, l.lay.sizes.len - 1), p.left, y));
+        };
+        var top = p.top;
+        if (p.above) top = @max(0, p.top.? - 0.6 * v.p.vh / l.lay.ppu);
+        v.gotoPage(p.index, top, false);
+    }
+
     fn follow(v: *Viewer, t: docmod.Target) void {
         switch (t) {
             .page => |p| {
                 v.pushJump();
-                if (v.p.zoom_mode == .fit_column) if (p.top) |y| if (v.doc()) |l| {
-                    v.fitStop(v.stopNear(l, @min(p.index, l.lay.sizes.len - 1), p.left, y));
-                };
-                var top = p.top;
-                if (p.above) if (v.doc()) |l| {
-                    top = @max(0, p.top.? - 0.6 * v.p.vh / l.lay.ppu);
-                };
-                v.gotoPage(p.index, top, false);
+                v.showPlace(p);
             },
             .uri => |u| {
                 const launcher = c.gtk_uri_launcher_new(u.ptr);
@@ -3174,6 +3192,85 @@ pub const Viewer = struct {
         v.mode = .normal;
         v.pushJumpAt(v.annot_origin);
         v.showAnnot(v.annot_list.items[v.annot_sel]);
+    }
+
+    fn openFigures(v: *Viewer) void {
+        const l = v.doc() orelse return v.toast("No document", .{});
+        v.loadFigures(v.readPlaces(l, 300));
+        const items = v.figures;
+        if (items.len == 0) return v.toast("{s}", .{if (v.fig_all) "No figures or tables found" else places_busy});
+        const cur = v.currentPage();
+        v.fig_sel = for (items, 0..) |p, i| {
+            if (p.page >= cur) break i;
+        } else items.len - 1;
+        v.fig_top = v.fig_sel -| 4;
+        v.fig_origin = v.jumpAnchor(l, v.p.ty);
+        v.mode = .figures;
+    }
+
+    /// Lists the figures and tables found so far. The selected one stays.
+    fn loadFigures(v: *Viewer, all: bool) void {
+        const l = v.doc() orelse return;
+        const new = l.buf.places.list(v.gpa) catch return;
+        if (v.fig_sel < v.figures.len) {
+            const old = v.figures[v.fig_sel];
+            for (new, 0..) |p, i| {
+                if (p.kind == old.kind and std.mem.eql(u8, &p.label, &old.label)) v.fig_sel = i;
+            }
+        }
+        v.gpa.free(v.figures);
+        v.figures = new;
+        v.fig_all = all;
+        v.queueDraw();
+    }
+
+    fn figuresKey(v: *Viewer, key: input.Key) void {
+        const l = v.doc() orelse return;
+        const n = v.figures.len;
+        const sel = v.fig_sel;
+        var next = sel;
+        if (key.special) |s| switch (s) {
+            .escape, .tab => return v.closeFigures(l),
+            .enter, .right => return v.followFigure(),
+            .up => next = sel -| 1,
+            .down => next = sel + 1,
+            .page_up => next = sel -| 8,
+            .page_down => next = sel + 8,
+            .home => next = 0,
+            .end => next = n - 1,
+            else => {},
+        } else if (key.ctrl) switch (key.char) {
+            'd', 'f' => next = sel + 8,
+            'u', 'b' => next = sel -| 8,
+            else => {},
+        } else switch (key.char) {
+            'j' => next = sel + 1,
+            'k' => next = sel -| 1,
+            'g' => next = 0,
+            'G' => next = n - 1,
+            'l', 'o', ' ' => return v.followFigure(),
+            'q', 'L' => return v.closeFigures(l),
+            else => {},
+        }
+        v.fig_sel = @min(next, n - 1);
+        if (v.fig_sel != sel) v.showFigure();
+    }
+
+    fn showFigure(v: *Viewer) void {
+        const l = v.doc() orelse return;
+        v.showPlace(v.placeTarget(l, v.figures[v.fig_sel]).page);
+    }
+
+    /// Closes the list and returns to the position from before it.
+    fn closeFigures(v: *Viewer, l: *Loaded) void {
+        v.mode = .normal;
+        v.jumpTo(l, v.fig_origin, "");
+    }
+
+    fn followFigure(v: *Viewer) void {
+        v.mode = .normal;
+        v.p.jumps.push(v.fig_origin);
+        v.showFigure();
     }
 
     fn deleteAnnot(v: *Viewer, l: *Loaded) void {
@@ -3874,14 +3971,15 @@ pub const Viewer = struct {
             defer c.cairo_destroy(cr);
             v.drawEmpty(cr, p.w, p.h);
         }
-        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks or v.mode == .recent or v.mode == .thumbs);
+        const panel = focused and (v.mode == .outline or v.mode == .annots or v.mode == .figures or v.mode == .bookmarks or v.mode == .recent or v.mode == .thumbs);
         if (focused) switch (v.mode) {
-            .outline, .annots, .bookmarks, .recent => {
+            .outline, .annots, .figures, .bookmarks, .recent => {
                 const cr = cairoNode(s, 0, 0, p.w, p.h);
                 defer c.cairo_destroy(cr);
                 switch (v.mode) {
                     .outline => v.drawOutline(cr, p.w, p.h),
                     .annots => v.drawAnnots(cr, p.w, p.h),
+                    .figures => v.drawFigures(cr, p.w, p.h),
                     .recent => v.drawRecent(cr, p.w, p.h),
                     else => v.drawBookmarks(cr, p.w, p.h),
                 }
@@ -4413,6 +4511,62 @@ pub const Viewer = struct {
         }
     }
 
+    fn drawFigures(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64) void {
+        const l = v.doc() orelse return;
+        const items = v.figures;
+        const pw = sidePanelWidth(w, 0.38, 420);
+        const x0 = w - pw;
+        var k: f64 = 1;
+        while (k <= 8) : (k += 1) {
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0.04);
+            c.cairo_rectangle(cr, x0 - k, 0, k, h);
+            c.cairo_fill(cr);
+        }
+        setColor(cr, theme.panel, 1);
+        c.cairo_rectangle(cr, x0, 0, pw, h);
+        c.cairo_fill(cr);
+        setColor(cr, theme.border, 1);
+        c.cairo_rectangle(cr, x0, 0, 1, h);
+        c.cairo_fill(cr);
+
+        _ = drawText(cr, "Figures and tables", v.f_title, x0 + 22, 30, theme.fg, 1, null);
+        var cbuf: [32]u8 = undefined;
+        const count = std.fmt.bufPrint(&cbuf, "{d}{s}", .{ items.len, if (v.fig_all) "" else "\u{2026}" }) catch "";
+        _ = drawRight(cr, count, v.f_mono, w - 22, 30, theme.muted);
+
+        const row_h: f64 = 58;
+        const y0: f64 = 56;
+        const rows: usize = @intFromFloat(@max(1, @floor((h - y0 - 8) / row_h)));
+        if (v.fig_sel < v.fig_top) v.fig_top = v.fig_sel;
+        if (v.fig_sel >= v.fig_top + rows) v.fig_top = v.fig_sel + 1 - rows;
+
+        var i = v.fig_top;
+        var ry = y0;
+        while (i < items.len and i < v.fig_top + rows) : ({
+            i += 1;
+            ry += row_h;
+        }) {
+            const p = items[i];
+            const selected = i == v.fig_sel;
+            if (selected) {
+                roundRect(cr, x0 + 10, ry + 2, pw - 20, row_h - 4, 8);
+                setColor(cr, theme.panel_hi, 1);
+                c.cairo_fill(cr);
+                roundRect(cr, x0 + 10, ry + 12, 3, row_h - 24, 1.5);
+                setColor(cr, theme.accent, 1);
+                c.cairo_fill(cr);
+            }
+            var nbuf: [48]u8 = undefined;
+            const name = std.fmt.bufPrint(&nbuf, "{s} {s}", .{ if (p.kind == .table) "Table" else "Figure", std.mem.sliceTo(&p.label, 0) }) catch "";
+            _ = drawText(cr, name, v.f_bold, x0 + 24, ry + 20, theme.fg, if (selected) 1 else 0.85, null);
+            var pbuf: [24]u8 = undefined;
+            const pg = std.fmt.bufPrint(&pbuf, "p. {d}", .{p.page + 1}) catch "";
+            _ = drawRight(cr, pg, v.f_num, w - 22, ry + 20, if (selected) theme.accent else theme.muted);
+            const caption = l.buf.places.captions.items[p.caption.start..p.caption.end];
+            _ = drawText(cr, caption, v.f_ui, x0 + 24, ry + 40, theme.fg, 0.9, pw - 48);
+        }
+    }
+
     fn drawHints(v: *Viewer, cr: *c.cairo_t, l: *Loaded, page: usize, x: f64, y: f64) void {
         const ppu = l.lay.ppu;
         const typed = v.hint_buf[0..v.hint_typed];
@@ -4482,7 +4636,7 @@ pub const Viewer = struct {
     }
 
     fn drawScrollbar(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64, vh: f64) void {
-        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots or v.mode == .bookmarks or v.mode == .recent))) return;
+        if (l.lay.total_h <= vh or (v.isFocus() and (v.mode == .outline or v.mode == .annots or v.mode == .figures or v.mode == .bookmarks or v.mode == .recent))) return;
         const track = vh - 12;
         const th = @max(32, track * vh / l.lay.total_h);
         const frac = v.p.sy / v.maxScroll()[1];
@@ -4848,6 +5002,7 @@ pub const Viewer = struct {
         .{ "2m  3u  4s", "… in palette color 2, 3, 4" },
         .{ "c  t  T  y", "comment / note / text / copy" },
         .{ "A", "annotations: e edit, m move" },
+        .{ "L", "list of figures and tables" },
         .{ "D", "draw: pen, line, arrow, shapes" },
         .{ "+  -  z", "zoom in / out / 100%" },
         .{ "s  a  c", "fit width / page / column" },
@@ -5014,11 +5169,12 @@ pub const Viewer = struct {
                 rx -= drawRight(cr, std.fmt.bufPrint(&cbuf, "{d}", .{v.thumb_count}) catch "", v.f_mono, rx, mid, theme.accent) + 18;
             }
         };
-        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .bookmarks or v.mode == .recent or v.mode == .move or v.mode == .draw) {
+        if (v.mode == .thumbs) {} else if (v.mode == .outline or v.mode == .hints or v.mode == .visual or v.mode == .annots or v.mode == .figures or v.mode == .bookmarks or v.mode == .recent or v.mode == .move or v.mode == .draw) {
             const tip: []const u8 = switch (v.mode) {
                 .outline, .recent => "j k move   \u{21b5} open   esc close",
                 .visual => "; word   [n]m highlight   u underline   s strike   c comment   t note   T text   y copy   esc",
                 .annots => "j k select   \u{21b5} go   e edit   m move   1-9 color   d delete   esc back",
+                .figures => "j k select   \u{21b5} go   esc back",
                 .bookmarks => "j k move   \u{21b5} go   d delete   esc close",
                 .move => "h j k l nudge   H J K L faster   \u{21b5} done   esc cancel",
                 .draw => "p l a r e x tool   c color   + - width   f fill   u undo   esc",
@@ -5892,6 +6048,7 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
         const l = if (q.loaded) |*x| x else continue;
         if (l.buf.places_wanted and !v.readPlaces(l, 10)) return 1;
     }
+    if (v.mode == .figures and !v.fig_all) v.loadFigures(true);
     v.idle_id = 0;
     return 0;
 }

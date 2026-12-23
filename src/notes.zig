@@ -70,7 +70,7 @@ fn appendQuote(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !
 /// Lines are joined by a space here, so "pre- and post-" looks the same and
 /// is told apart by its next word. A word that already has a hyphen keeps
 /// this one too ("state-of- the-art").
-fn hyphenBreak(s: []const u8, i: usize) ?usize {
+pub fn hyphenBreak(s: []const u8, i: usize) ?usize {
     const len: usize = if (s[i] == '-') 1 else if (std.mem.startsWith(u8, s[i..], "\u{2010}")) 3 else {
         if (!std.mem.startsWith(u8, s[i..], "\u{ad}")) return null;
         return if (i + 2 < s.len and s[i + 2] == ' ') i + 3 else i + 2;
