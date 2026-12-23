@@ -4045,11 +4045,16 @@ pub const Viewer = struct {
             setColor(cr, theme.hint, 0.18);
             c.cairo_fill(cr);
 
+            // Drawn at its 100%-zoom size around (0, 0), scaled with the page.
+            c.cairo_save(cr);
+            defer c.cairo_restore(cr);
+            c.cairo_translate(cr, lx, ly);
+            c.cairo_scale(cr, badgeScale(ppu), badgeScale(ppu));
             const tw = measure(cr, lab, v.f_mono);
             const bw = tw + 10;
             const bh: f64 = 18;
-            const bx = lx - 4;
-            const by = ly - bh + 4;
+            const bx: f64 = -4;
+            const by = -bh + 4;
             c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
             roundRect(cr, bx, by + 1.5, bw, bh, 5);
             c.cairo_fill(cr);
@@ -4072,11 +4077,16 @@ pub const Viewer = struct {
             const lab = hints.label(i, v.hint_len, &buf);
             if (!std.mem.startsWith(u8, lab, typed)) continue;
             const ch = pt.chars[h.idx].rect;
+            // Drawn at its 100%-zoom size around (0, 0), scaled with the page.
+            c.cairo_save(cr);
+            defer c.cairo_restore(cr);
+            c.cairo_translate(cr, x + ch.x * ppu, y + (ch.y + ch.h / 2) * ppu);
+            c.cairo_scale(cr, badgeScale(ppu), badgeScale(ppu));
             const tw = measure(cr, lab, v.f_mono);
             const bw = tw + 6;
             const bh: f64 = 15;
-            const bx = x + ch.x * ppu - 2;
-            const by = y + (ch.y + ch.h / 2) * ppu - bh / 2;
+            const bx: f64 = -2;
+            const by = -bh / 2;
             c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
             roundRect(cr, bx, by + 1.5, bw, bh, 5);
             c.cairo_fill(cr);
@@ -4905,7 +4915,7 @@ fn onSnapshot(widget: [*c]c.GtkWidget, s: ?*c.GtkSnapshot) callconv(.c) void {
 /// Width of a comment badge in pixels at 100% zoom; it scales with the page.
 const badge_w: f64 = 9;
 
-/// Scale of comment badges at `ppu` pixels per point.
+/// Scale of comment badges and hint labels at `ppu` pixels per point.
 fn badgeScale(ppu: f64) f64 {
     return ppu / L.ppu_100;
 }
