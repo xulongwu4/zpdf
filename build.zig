@@ -27,6 +27,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     // File managers find this in <prefix>/share/thumbnailers.
     b.installFile("data/zpdf.thumbnailer", "share/thumbnailers/zpdf.thumbnailer");
+    // Application launchers find these in <prefix>/share.
+    b.installFile("data/zpdf.desktop", "share/applications/zpdf.desktop");
+    b.installFile("data/zpdf.svg", "share/icons/hicolor/scalable/apps/zpdf.svg");
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

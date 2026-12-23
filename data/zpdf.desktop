@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=zpdf
+Comment=Keyboard-driven PDF and DjVu viewer
+TryExec=zpdf
+Exec=zpdf %F
+Icon=zpdf
+Terminal=false
+StartupNotify=true
+Categories=Office;Viewer;
+MimeType=application/pdf;application/x-pdf;image/vnd.djvu;image/x-djvu;

@@ -17,6 +17,9 @@ zig build run -- a.pdf b.pdf      # each file opens in its own tab
 zig build test                    # unit tests (these do not need GTK)
 ```
 
+`zig build` also installs a desktop entry and an icon under `share`. With `--prefix ~/.local`, zpdf appears in
+the application launcher.
+
 ## Keys
 
 | Keys | Action |

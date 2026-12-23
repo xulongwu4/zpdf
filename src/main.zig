@@ -6,6 +6,9 @@ const thumbnailer = @import("thumbnailer.zig");
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len > 1 and std.mem.eql(u8, args[1], "--thumbnail")) return thumbnailer.run(init.gpa, args[2..]);
+    // GTK uses this as the Wayland app ID, which must match zpdf.desktop for
+    // the desktop to show zpdf's icon on its windows.
+    c.g_set_prgname("zpdf");
     c.gtk_init();
 
     const v = try Viewer.create(init.gpa);
