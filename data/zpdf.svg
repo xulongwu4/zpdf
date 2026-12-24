@@ -2,14 +2,14 @@
   <title>zpdf</title>
   <defs>
     <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#30303a"/>
-      <stop offset="1" stop-color="#18181d"/>
+      <stop offset="0" stop-color="#3a3a46"/>
+      <stop offset="1" stop-color="#22222a"/>
     </linearGradient>
   </defs>
   <!-- Dark page with a folded corner in zpdf's accent color. -->
-  <path d="M30 8H84L112 36V106A14 14 0 0 1 98 120H30A14 14 0 0 1 16 106V22A14 14 0 0 1 30 8Z" fill="url(#page)" stroke="#5a5a68" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M30 8H84L112 36V106A14 14 0 0 1 98 120H30A14 14 0 0 1 16 106V22A14 14 0 0 1 30 8Z" fill="url(#page)" stroke="#9a9ab0" stroke-width="3" stroke-linejoin="round"/>
   <path d="M84 8V27A9 9 0 0 0 93 36H112Z" fill="#8ab4f8"/>
   <!-- A Z: two lines of text joined by a bolt in Zig's orange. The bars run under the bolt. -->
-  <path d="M36 52H84L74 64H36ZM92 104H44L54 92H92Z" fill="#dcdce4"/>
-  <path d="M80 52L96 47L60 92L48 104L32 109L68 64Z" fill="#f7a41d"/>
+  <path d="M36 48H84L74 60H36ZM92 100H44L54 88H92Z" fill="#dcdce4"/>
+  <path d="M80 48L96 43L60 88L48 100L32 105L68 60Z" fill="#f7a41d"/>
 </svg>
