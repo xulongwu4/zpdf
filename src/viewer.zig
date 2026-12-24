@@ -19,6 +19,7 @@ const carry = @import("carry.zig");
 const bmarks = @import("bookmarks.zig");
 const Jumps = @import("jumps.zig").Jumps;
 const search_mod = @import("search.zig");
+const renderer = @import("renderer.zig");
 const thumbs = @import("thumbs.zig");
 const completion = @import("complete.zig");
 const Document = docmod.Document;
@@ -186,6 +187,11 @@ const Buffer = struct {
     /// Changes to annotations that came from the PDF itself since the last
     /// `:w`. They are not in the store, so closing loses them.
     dirty: bool = false,
+    /// What the background thread renders pages from: the file, without
+    /// changes made since. Null when all pages are rendered in the main thread.
+    copy: ?*renderer.Copy = null,
+    /// Pages with changes that count for `dirty`; `copy` lacks them.
+    edited: std.ArrayList(usize) = .empty,
     /// The last update of the store failed, so closing loses changes too.
     store_failed: bool = false,
     /// The store entries of earlier versions still count as current.
@@ -301,6 +307,8 @@ const Buffer = struct {
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         self.savePos();
+        if (self.copy) |x| x.release();
+        self.edited.deinit(gpa);
         if (self.monitor) |m| {
             _ = c.g_file_monitor_cancel(m);
             c.g_object_unref(m);
@@ -436,6 +444,8 @@ pub const Viewer = struct {
     tick_id: c_uint = 0,
     last_frame: i64 = 0,
     idle_id: c_uint = 0,
+    /// Renders pages in the background.
+    render_thread: *renderer.Renderer,
     /// Pending save of reading positions.
     pos_timer: c_uint = 0,
     drag_x: f64 = 0,
@@ -555,6 +565,7 @@ pub const Viewer = struct {
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
         const v = try gpa.create(Viewer);
         errdefer gpa.destroy(v);
+        const render_thread = try renderer.Renderer.create(gpa, &onRendered, v);
 
         const provider = c.gtk_css_provider_new();
         c.gtk_css_provider_load_from_string(provider, theme.css);
@@ -596,6 +607,7 @@ pub const Viewer = struct {
 
         v.* = .{
             .gpa = gpa,
+            .render_thread = render_thread,
             .comp_arena = .init(gpa),
             .recent_arena = .init(gpa),
             .window = win,
@@ -771,6 +783,7 @@ pub const Viewer = struct {
         }
         v.tabs.deinit(v.gpa);
         v.panes.deinit(v.gpa);
+        v.render_thread.destroy();
         if (v.toast_timer != 0) _ = c.g_source_remove(v.toast_timer);
         v.links.deinit(v.gpa);
         v.word_hints.deinit(v.gpa);
@@ -825,6 +838,7 @@ pub const Viewer = struct {
     fn loadBuffer(v: *Viewer, path: [*:0]const u8, place: Place, old: ?*const Buffer) ?*Buffer {
         var err = std.mem.zeroes([512]u8);
         const password = v.password orelse if (old) |o| o.doc.password else null;
+        const file = renderer.FileId.of(path);
         var opened = Document.open(v.gpa, path, password, &err) catch |e| {
             if (e == error.Encrypted) v.addLocked(std.mem.span(path), place) else v.toast("Cannot open: {s}", .{std.mem.sliceTo(&err, 0)});
             return null;
@@ -856,6 +870,8 @@ pub const Viewer = struct {
         };
         @memset(thumb_cache, null);
         b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
+        // A file replaced meanwhile may not be the version that was opened.
+        if (std.meta.eql(file, renderer.FileId.of(path))) v.renewCopy(b);
         v.watch(b);
         v.loadStore(b, if (old) |o| o.hash else null);
         b.loadPos(v.gpa);
@@ -2175,34 +2191,104 @@ pub const Viewer = struct {
         v.wakeIdle();
     }
 
-    /// Renders one stale page near the viewport. Returns false when idle.
-    fn renderOne(v: *Viewer) bool {
-        const l = v.doc() orelse return false;
-        const n = l.cache.len;
+    /// Gives `b` a background copy of its file as it is now, which must have
+    /// the same content as `b.doc`.
+    fn renewCopy(v: *Viewer, b: *Buffer) void {
+        dropCopy(b);
+        b.edited.clearRetainingCapacity();
+        const file = renderer.FileId.of(b.doc.path.ptr) orelse return;
+        b.copy = v.render_thread.copyOf(&b.doc, file) catch null;
+    }
+
+    fn dropCopy(b: *Buffer) void {
+        if (b.copy) |x| x.release();
+        b.copy = null;
+    }
+
+    /// The copy to render page `i` of `b` from in the background. Null when
+    /// it would come out different from `b.doc`. Highlights do not count:
+    /// they are not part of the rendered page.
+    fn copyFor(v: *Viewer, b: *Buffer, i: usize) ?*renderer.Copy {
+        if (std.mem.indexOfScalar(usize, b.edited.items, i) != null) return null;
+        for (b.stored.items) |o| if (o.page == i and c.poppler_annot_get_annot_type(o.obj) != c.POPPLER_ANNOT_HIGHLIGHT) return null;
+        // An annotation being moved is hidden on its page.
+        if (v.moving) |m| if (m.buf == b and m.page == i) return null;
+        return b.copy;
+    }
+
+    /// The pages in view in `v.p`, and those with the ones next to them.
+    fn nearPages(v: *Viewer, l: *Loaded) struct { first: usize, last: usize, lo: usize, hi: usize } {
         const first = l.lay.pageAt(v.p.sy);
         const last = @min(l.lay.pageAt(v.p.sy + v.p.vh), first + 8);
-        const lo = first -| 1;
-        const hi = @min(n - 1, last + 1);
-        var pick: ?usize = null;
-        for (first..last + 1) |i| if (v.stale(l, i)) {
-            pick = i;
-            break;
-        };
-        if (pick == null and v.stale(l, hi)) pick = hi;
-        if (pick == null and v.stale(l, lo)) pick = lo;
-        if (pick) |p| {
-            const scale = v.renderScale(l, p);
-            const surf = l.buf.doc.render(p, scale, false) orelse return false;
-            if (l.cache[p]) |old| old.free();
-            l.cache[p] = .{ .surface = surf, .scale = scale };
-            v.queueDraw();
-            return true;
+        return .{ .first = first, .last = last, .lo = first -| 1, .hi = @min(l.cache.len - 1, last + 1) };
+    }
+
+    /// Starts rendering a stale page in view, or next to the view if `ahead`,
+    /// in the background. A page that needs the main thread is rendered here;
+    /// returns true then.
+    fn renderOne(v: *Viewer, ahead: bool) bool {
+        const l = v.doc() orelse return false;
+        const near = v.nearPages(l);
+        if (!ahead) {
+            for (near.first..near.last + 1) |i| if (v.renderPage(l, i)) return true;
+            return false;
         }
-        for (l.cache, 0..) |*e, j| if (e.*) |x| if (j + 3 < lo or j > hi + 3) {
+        if (v.renderPage(l, near.hi) or v.renderPage(l, near.lo)) return true;
+        for (l.cache, 0..) |*e, j| if (e.*) |x| if (j + 3 < near.lo or j > near.hi + 3) {
             x.free();
             e.* = null;
         };
         return false;
+    }
+
+    fn renderPage(v: *Viewer, l: *Loaded, i: usize) bool {
+        if (!v.stale(l, i)) return false;
+        const surf = v.renderFrom(l.buf, i, v.renderScale(l, i), false) orelse return false;
+        setImage(&l.cache[i], surf, v.renderScale(l, i));
+        v.queueDraw();
+        return true;
+    }
+
+    /// Renders page `i` here if the background copy cannot. Otherwise starts
+    /// a job for it, unless one is running, and returns null.
+    fn renderFrom(v: *Viewer, b: *Buffer, i: usize, scale: f64, thumb: bool) ?*c.cairo_surface_t {
+        const copy = v.copyFor(b, i) orelse return b.doc.render(i, scale, false);
+        if (!v.render_thread.busy) v.render_thread.start(copy, i, scale, thumb);
+        return null;
+    }
+
+    fn setImage(e: *?Cached, surf: *c.cairo_surface_t, scale: f64) void {
+        if (e.*) |old| old.free();
+        e.* = .{ .surface = surf, .scale = scale };
+    }
+
+    /// Takes the page that the background thread rendered.
+    fn pageRendered(v: *Viewer) void {
+        const job = v.render_thread.take();
+        defer if (job.surface) |s| c.cairo_surface_destroy(s);
+        v.wakeIdle();
+        const b = for (v.panes.items) |q| {
+            const l = q.loaded orelse continue;
+            if (l.buf.copy) |x| if (x.serial == job.serial) break l.buf;
+        } else return;
+        const surf = job.surface orelse return dropCopy(b);
+        // Changed since the job started.
+        if (v.copyFor(b, job.page) == null) return;
+        if (job.thumb) {
+            if (v.thumbStale(b, job.page)) setImage(&b.thumbs[job.page], c.cairo_surface_reference(surf).?, job.scale);
+            return v.queueDraw();
+        }
+        const saved = v.p;
+        defer v.p = saved;
+        for (v.panes.items) |q| {
+            const l = if (q.loaded) |*x| x else continue;
+            if (l.buf != b or q.tab != v.tab()) continue;
+            v.p = q;
+            const near = v.nearPages(l);
+            if (job.page < near.lo or job.page > near.hi or !v.stale(l, job.page)) continue;
+            setImage(&l.cache[job.page], c.cairo_surface_reference(surf).?, job.scale);
+        }
+        v.queueDraw();
     }
 
     fn thumbScale(v: *Viewer, b: *Buffer, i: usize) f64 {
@@ -2214,16 +2300,15 @@ pub const Viewer = struct {
         return e.outdated or @abs(e.scale - v.thumbScale(b, i)) > 1e-6;
     }
 
-    /// Renders one stale thumbnail drawn in the last frame. False when idle.
+    /// Like `renderOne`, for a stale thumbnail drawn in the last frame.
     fn renderThumb(v: *Viewer) bool {
         for (v.thumb_want) |want| {
             const b = want.buf orelse continue;
             if (want.lo >= b.thumbs.len) continue;
             for (want.lo..@min(want.hi, b.thumbs.len - 1) + 1) |i| if (v.thumbStale(b, i)) {
                 const scale = v.thumbScale(b, i);
-                const surf = b.doc.render(i, scale, false) orelse return false;
-                if (b.thumbs[i]) |old| old.free();
-                b.thumbs[i] = .{ .surface = surf, .scale = scale };
+                const surf = v.renderFrom(b, i, scale, true) orelse continue;
+                setImage(&b.thumbs[i], surf, scale);
                 v.queueDraw();
                 return true;
             };
@@ -2745,6 +2830,7 @@ pub const Viewer = struct {
             b.removePos();
             b.file_hash = hashFile(b.doc.path.ptr);
             b.hash = b.file_hash;
+            v.renewCopy(b);
             b.savePos();
             if (b.hash != null and b.bookmarks.items.len > 0) _ = v.syncStore(b);
         }
@@ -3568,7 +3654,12 @@ pub const Viewer = struct {
     /// PDF dirty.
     fn bufChanged(v: *Viewer, buf: *Buffer, i: usize, stored: bool) void {
         v.pageStale(buf, i);
-        if (stored) v.saveStore(buf) else buf.dirty = true;
+        if (stored) {
+            v.saveStore(buf);
+        } else {
+            buf.dirty = true;
+            buf.edited.append(v.gpa, i) catch dropCopy(buf);
+        }
         v.scheduleRender();
         v.queueDraw();
     }
@@ -4716,7 +4807,6 @@ pub const Viewer = struct {
     fn snapPages(v: *Viewer, s: *c.GtkSnapshot, l: *Loaded) void {
         const bottom = v.p.sy + v.p.vh;
         const ppu = l.lay.ppu;
-        var need_render = false;
         var i = l.lay.pageAt(v.p.sy);
         while (i < l.lay.sizes.len) : (i += 1) {
             const r = l.lay.pageRect(i);
@@ -4738,10 +4828,8 @@ pub const Viewer = struct {
                 const tw: f64 = @floatFromInt(c.cairo_image_surface_get_width(e.surface));
                 const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
                 v.snapPage(s, l.buf, i, t, page, rect(x, y, tw * f, th * f), c.GSK_SCALING_FILTER_LINEAR, ppu);
-                if (v.stale(l, i)) need_render = true;
             } else {
                 if (v.dark) fillRgb8(s, v.cfg.settings.recolor_lightcolor, x, y, r.w, r.h) else fillRgba(s, 1, 1, 1, 1, x, y, r.w, r.h);
-                need_render = true;
             }
 
             if (v.pageOverlay(l, i)) {
@@ -4757,7 +4845,8 @@ pub const Viewer = struct {
                 }
             }
         }
-        if (need_render) v.scheduleRender();
+        const near = v.nearPages(l);
+        for (near.lo..near.hi + 1) |j| if (v.stale(l, j)) return v.scheduleRender();
     }
 
     /// Page `i` of `b`, its image `t` drawn at `img` and clipped to `clip`
@@ -6726,11 +6815,11 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     }
     const saved = v.p;
     defer v.p = saved;
-    for (v.panes.items) |q| {
+    for ([_]bool{ false, true }) |ahead| for (v.panes.items) |q| {
         if (q.tab != v.tab()) continue;
         v.p = q;
-        if (v.renderOne()) return 1;
-    }
+        if (v.renderOne(ahead)) return 1;
+    };
     v.p = saved;
     if (v.renderThumb()) return 1;
     for (v.panes.items) |q| {
@@ -6745,6 +6834,11 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     }
     if (v.mode == .figures and !v.fig_all) v.loadFigures(true);
     v.idle_id = 0;
+    return 0;
+}
+
+fn onRendered(data: c.gpointer) callconv(.c) c.gboolean {
+    from(data).pageRendered();
     return 0;
 }
 

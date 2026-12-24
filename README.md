@@ -426,6 +426,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 |---|---|
 | `src/main.zig` | entry point and main loop |
 | `src/viewer.zig` | window, tabs and panes, drawing, modes, input dispatch, render cache |
+| `src/renderer.zig` | background thread that renders pages from its own copy of the document |
 | `src/document.zig` | poppler wrapper: pages, rendering, search, links, outline, annotations, save |
 | `src/djvu.zig` | djvulibre wrapper: DjVu page sizes, rendering, hidden text, outline |
 | `src/pdfgen.zig` | blank PDF whose pages hold a DjVu document's annotations |
