@@ -178,6 +178,8 @@ const Buffer = struct {
     /// Changes to annotations that came from the PDF itself since the last
     /// `:w`. They are not in the store, so closing loses them.
     dirty: bool = false,
+    /// The last update of the store failed, so closing loses changes too.
+    store_failed: bool = false,
     /// Panes showing this buffer.
     refs: usize = 0,
     /// SHA-256 (hex) of the file when it was opened or last written: the
@@ -203,6 +205,11 @@ const Buffer = struct {
     thumb_box_h: f64 = 0,
 
     const Stored = struct { id: [store.id_len]u8, page: usize, obj: *c.PopplerAnnot };
+
+    /// Whether closing the buffer loses changes.
+    fn unsaved(b: *const Buffer) bool {
+        return b.dirty or b.store_failed;
+    }
 
     /// Whether changes to `obj` are saved to the store.
     fn isStored(self: *const Buffer, obj: *c.PopplerAnnot) bool {
@@ -891,9 +898,14 @@ pub const Viewer = struct {
         const a = arena.allocator();
         const merged = v.mergeStore(b, a) catch |e| {
             v.toast("Cannot update the store: {s}", .{@errorName(e)});
+            b.store_failed = true;
             return false;
         };
-        if (merged.annotations.len == 0 and merged.bookmarks.len == 0) removeStore(b) else if (!v.writeStore(b, a, merged)) return true;
+        if (merged.annotations.len == 0 and merged.bookmarks.len == 0) removeStore(b) else if (!v.writeStore(b, a, merged)) {
+            b.store_failed = true;
+            return true;
+        }
+        b.store_failed = false;
         v.setBase(b, a, merged);
         return true;
     }
@@ -1219,7 +1231,7 @@ pub const Viewer = struct {
         var lose = false;
         for (v.panes.items) |q| {
             const l = q.loaded orelse continue;
-            if (!q.closing or !l.buf.dirty) continue;
+            if (!q.closing or !l.buf.unsaved()) continue;
             var kept = false;
             for (v.panes.items) |o| if (!o.closing) if (o.loaded) |ol| if (ol.buf == l.buf) {
                 kept = true;
@@ -2299,7 +2311,7 @@ pub const Viewer = struct {
 
     /// Reloading replaces the buffer in every pane that shows it.
     fn reloadLoses(v: *Viewer) bool {
-        return if (v.doc()) |l| l.buf.dirty else false;
+        return if (v.doc()) |l| l.buf.unsaved() else false;
     }
 
     /// False (with a hint naming `force_cmd`) when unsaved annotations would be lost.
@@ -2342,12 +2354,14 @@ pub const Viewer = struct {
             v.toast("Cannot save: {s}", .{std.mem.sliceTo(&err, 0)});
             return false;
         };
+        v.toast("Saved {s}", .{std.fs.path.basename(target)});
         if (own) {
             // The stored annotations are now part of the file, whose content
             // (and so its store key) changed: retire the old entry. Bookmarks
             // and the reading position are not in the file, so they move to
             // the new key.
             b.dirty = false;
+            b.store_failed = false;
             b.clearStored(v.gpa);
             b.clearBase(v.gpa);
             if (synced) removeStore(b);
@@ -2357,7 +2371,6 @@ pub const Viewer = struct {
             b.savePos();
             if (b.hash != null and b.bookmarks.items.len > 0) _ = v.syncStore(b);
         }
-        v.toast("Saved {s}", .{std.fs.path.basename(target)});
         return true;
     }
 
@@ -2484,8 +2497,9 @@ pub const Viewer = struct {
         const offset = (v.p.ty - l.lay.offsets[page]) / l.lay.ppu;
         _ = bmarks.set(&l.buf.bookmarks, v.gpa, name, @intCast(page), offset) catch return v.toast("Out of memory", .{});
         if (l.buf.hash == null) return v.toast("Bookmark {s} set for this session only: the store is unavailable", .{name});
-        v.saveStore(l.buf);
+        // Before saving, so that an error from the store replaces it.
         v.toast("Bookmark {s} set on page {d}", .{ name, page + 1 });
+        v.saveStore(l.buf);
     }
 
     /// Index of the bookmark `name`; reports when there is none.
@@ -2510,8 +2524,8 @@ pub const Viewer = struct {
         const l = v.doc() orelse return v.toast("No document", .{});
         const i = v.findBookmark(l, name) orelse return;
         bmarks.remove(&l.buf.bookmarks, v.gpa, i);
-        v.saveStore(l.buf);
         v.toast("Bookmark {s} deleted", .{name});
+        v.saveStore(l.buf);
     }
 
     fn openBookmarks(v: *Viewer) void {
@@ -3157,8 +3171,8 @@ pub const Viewer = struct {
             st.color = rgb;
             l.buf.doc.updateFreeText(a.*, st, a.contents);
         } else l.buf.doc.setAnnotColor(a.*, rgb);
-        v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
         v.toast("Color {d}", .{k});
+        v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
     }
 
     fn createMarkup(v: *Viewer, sel: Sel, kind: docmod.MarkupKind, color: ?[3]u8, contents: []const u8) void {
@@ -3169,13 +3183,13 @@ pub const Viewer = struct {
         defer rects.deinit(v.gpa);
         pt.selectionRects(v.gpa, sel.anchor, sel.cursor, &rects) catch return;
         const obj = l.buf.doc.addMarkup(sel.page, kind, rects.items, color, contents) catch return v.toast("Nothing to mark: the selection is blank", .{});
-        v.annotChanged(l, sel.page, v.storeNew(l.buf, sel.page, obj));
         const word: []const u8 = switch (kind) {
             .highlight => if (contents.len > 0) "Comment" else "Highlight",
             .underline => "Underline",
             .strikeout => "Strikeout",
         };
         v.toast("{s} added", .{word});
+        v.annotChanged(l, sel.page, v.storeNew(l.buf, sel.page, obj));
     }
 
     /// Adds a new annotation to the store. False when it cannot be stored.
@@ -3224,14 +3238,14 @@ pub const Viewer = struct {
             .sticky => |p| {
                 if (s.len == 0) return v.toast("Empty note discarded", .{});
                 const obj = l.buf.doc.addNote(p.page, p.x, p.y, s) catch return v.toast("Cannot add the note", .{});
-                v.annotChanged(l, p.page, v.storeNew(l.buf, p.page, obj));
                 v.toast("Note added", .{});
+                v.annotChanged(l, p.page, v.storeNew(l.buf, p.page, obj));
             },
             .free_text => |p| {
                 if (s.len == 0) return v.toast("Empty text discarded", .{});
                 const obj = l.buf.doc.addFreeText(p.page, p.x, p.y, v.text_style, s) catch return v.toast("Cannot add the text", .{});
-                v.annotChanged(l, p.page, v.storeNew(l.buf, p.page, obj));
                 v.toast("Text added", .{});
+                v.annotChanged(l, p.page, v.storeNew(l.buf, p.page, obj));
             },
             .edit => |e| {
                 const ref = e.ref;
@@ -3240,14 +3254,15 @@ pub const Viewer = struct {
                 if (a.kind == .free_text) {
                     if (s.len == 0) return v.removeAnnot(l, ref);
                     l.buf.doc.updateFreeText(a.*, v.text_style, s);
+                    v.toast("Text updated", .{});
                     v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
                     if (e.panel) v.rebuildAnnotList();
-                    return v.toast("Text updated", .{});
+                    return;
                 }
                 l.buf.doc.setContents(a.*, s);
+                v.toast("{s}", .{if (s.len > 0) "Comment updated" else "Comment removed"});
                 v.annotChanged(l, ref.page, l.buf.isStored(a.obj));
                 if (e.panel) v.rebuildAnnotList();
-                v.toast("{s}", .{if (s.len > 0) "Comment updated" else "Comment removed"});
             },
         }
     }
@@ -3430,12 +3445,18 @@ pub const Viewer = struct {
 
     fn removeAnnot(v: *Viewer, l: *Loaded, ref: AnnotRef) void {
         const a = v.annotAt(l, ref) orelse return;
-        const kind = a.kind;
+        v.toast("{s} deleted", .{a.kind.label()});
+        v.dropAnnot(l, ref);
+    }
+
+    /// Removes an annotation. A message about it comes before the call, so
+    /// that an error from the store replaces it.
+    fn dropAnnot(v: *Viewer, l: *Loaded, ref: AnnotRef) void {
+        const a = v.annotAt(l, ref) orelse return;
         const stored = l.buf.isStored(a.obj);
         l.buf.doc.removeAnnot(a.*);
         if (stored) _ = l.buf.unstore(a.obj);
         v.annotChanged(l, ref.page, stored);
-        v.toast("{s} deleted", .{kind.label()});
     }
 
     /// Opens the prompt on the comment (or text, for free text) of `ref`.
@@ -3611,8 +3632,8 @@ pub const Viewer = struct {
             const l = v.loadedFor(st.buf) orelse continue;
             for (v.pageAnnots(l, st.page), 0..) |a, k| {
                 if (docmod.Document.annotCore(a.obj) != st.core) continue;
-                v.removeAnnot(l, .{ .page = st.page, .idx = k });
-                return v.toast("Undone", .{});
+                v.toast("Undone", .{});
+                return v.dropAnnot(l, .{ .page = st.page, .idx = k });
             }
         }
         v.toast("Nothing to undo", .{});
@@ -3826,6 +3847,7 @@ pub const Viewer = struct {
         c.poppler_annot_set_flags(m.obj, m.flags);
         if (keep and moved) {
             m.buf.doc.moveAnnot(m.page, m.obj, m.x, m.y);
+            v.toast("Moved", .{});
             v.bufChanged(m.buf, m.page, m.buf.isStored(m.obj));
         }
         v.renderNow(m.buf, m.page);
@@ -3847,7 +3869,6 @@ pub const Viewer = struct {
                 }
             };
         }
-        if (keep and moved) v.toast("Moved", .{});
     }
 
     fn moveKey(v: *Viewer, key: input.Key) void {
@@ -4209,7 +4230,7 @@ pub const Viewer = struct {
             var count: usize = 0;
             for (v.panes.items) |q| if (q.tab == t) {
                 count += 1;
-                if (q.loaded) |l| dirty = dirty or l.buf.dirty;
+                if (q.loaded) |l| dirty = dirty or l.buf.unsaved();
             };
             var nbuf: [16]u8 = undefined;
             const num = std.fmt.bufPrint(&nbuf, "{d}", .{i + 1}) catch "";
@@ -5422,7 +5443,7 @@ pub const Viewer = struct {
         } else if (l) |ld| {
             const nw = drawText(cr, std.fs.path.basename(ld.buf.doc.path), v.f_bold, pad, mid, theme.fg, 0.9, @max(40, rx - pad - 30));
             c.cairo_new_path(cr);
-            if (ld.buf.dirty) {
+            if (ld.buf.unsaved()) {
                 c.cairo_arc(cr, pad + nw + 10, mid, 3.5, 0, 2 * pi);
                 setColor(cr, theme.match, 1);
                 c.cairo_fill(cr);

@@ -270,8 +270,8 @@ PDF until you run `:w`.
 
 Annotations that were already in the PDF are not stored. Editing, moving or deleting them changes
 the PDF itself, so it needs `:w`. A filled dot after the file name (and in the tab) means there
-are such unsaved changes. Closing the last pane of a changed file, `o`, `R` and closing the
-window warn once; repeat the command or add `!` to discard.
+are such unsaved changes, or that the store could not be updated. Closing the last pane of a
+changed file, `o`, `R` and closing the window warn once; repeat the command or add `!` to discard.
 
 DjVu files open like PDFs: pages, text selection, search, outline, thumbnails and all annotation
 kinds work. zpdf cannot write annotations into a DjVu file, so they stay in the store and `:w`
