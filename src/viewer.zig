@@ -15,6 +15,7 @@ const refs = @import("refs.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
 const notes = @import("notes.zig");
+const carry = @import("carry.zig");
 const bmarks = @import("bookmarks.zig");
 const Jumps = @import("jumps.zig").Jumps;
 const search_mod = @import("search.zig");
@@ -181,6 +182,8 @@ const Buffer = struct {
     dirty: bool = false,
     /// The last update of the store failed, so closing loses changes too.
     store_failed: bool = false,
+    /// The store entries of earlier versions still count as current.
+    retire_wanted: bool = false,
     /// Panes showing this buffer.
     refs: usize = 0,
     /// SHA-256 (hex) of the file when it was opened or last written: the
@@ -789,7 +792,7 @@ pub const Viewer = struct {
 
     /// Shows `path` in `p`, sharing the buffer when another pane has it open.
     fn openInto(v: *Viewer, p: *Pane, path: [*:0]const u8) bool {
-        const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path) orelse return false;
+        const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path, null) orelse return false;
         if (v.attach(p, b)) {
             p.pending_anchor = b.pos;
             addRecent(b);
@@ -805,7 +808,8 @@ pub const Viewer = struct {
         return null;
     }
 
-    fn loadBuffer(v: *Viewer, path: [*:0]const u8) ?*Buffer {
+    /// `replaced` is the store key of the version that a reload replaces.
+    fn loadBuffer(v: *Viewer, path: [*:0]const u8, replaced: ?[64]u8) ?*Buffer {
         var err = std.mem.zeroes([512]u8);
         var opened = Document.open(v.gpa, path, &err) catch {
             v.toast("Cannot open: {s}", .{std.mem.sliceTo(&err, 0)});
@@ -839,7 +843,7 @@ pub const Viewer = struct {
         @memset(thumb_cache, null);
         b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
         v.watch(b);
-        v.loadStore(b);
+        v.loadStore(b, replaced);
         b.loadPos(v.gpa);
         return b;
     }
@@ -868,41 +872,279 @@ pub const Viewer = struct {
             b.outdated = false;
             return;
         }
-        if (!b.unsaved() and !hasStoreFile(b)) return v.reloadBuffer(b);
+        if (!b.unsaved()) return v.reloadBuffer(b);
         if (!b.outdated) v.toast("{s} changed on disk \u{2014} R to reload", .{std.fs.path.basename(b.doc.path)});
         b.outdated = true;
     }
 
     // ── sidecar store ───────────────────────────────────────────────────
 
-    /// Path of `b`'s store file, or null when its hash is unknown.
-    fn storePath(b: *const Buffer, buf: []u8) ?[:0]u8 {
-        const hex = if (b.hash) |*h| h else return null;
-        return store.filePath(buf, std.mem.span(c.g_get_user_data_dir()), hex) catch null;
+    /// Path of the store file for `hash`, or null when there is no hash.
+    fn storePath(hash: ?[64]u8, buf: []u8) ?[:0]u8 {
+        const hex = hash orelse return null;
+        return store.filePath(buf, std.mem.span(c.g_get_user_data_dir()), &hex) catch null;
     }
 
-    /// Hashes the file and adds the annotations and bookmarks stored for that content.
-    fn loadStore(v: *Viewer, b: *Buffer) void {
+    /// Hashes the file and adds the annotations and bookmarks stored for that
+    /// content, or else those of the version before it. `replaced` is the store
+    /// key of the version that a reload replaces.
+    fn loadStore(v: *Viewer, b: *Buffer, replaced: ?[64]u8) void {
         b.file_hash = hashFile(b.doc.path.ptr) orelse return;
         b.hash = b.file_hash;
         var arena = std.heap.ArenaAllocator.init(v.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const disk = readStore(b, a) catch |e| {
+        const lock = lockStore();
+        defer unlockStore(lock);
+        const own = readStore(b.hash, a) catch |e| {
             // Keep the file: autosave must not overwrite what we could not read.
             b.hash = null;
             return v.toast("Cannot read stored annotations: {s}", .{@errorName(e)});
-        } orelse return;
+        };
+        // An entry without a path was taken over by a later version. When the
+        // file is back at this one, the later changes count.
+        if (own == null or own.?.path.len == 0) {
+            if (previousStore(b, a, replaced)) |old| if (v.takeOver(b, a, old)) return;
+        }
+        var disk = own orelse return;
         v.applyMerge(b, .{ .file = disk, .incoming = disk.annotations });
+        var changed = v.fillAnchors(b, a, &disk) catch false;
+        var pbuf: [4096]u8 = undefined;
+        const last = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{disk.path}, 0) catch "";
+        if (last.len == 0 or c.g_file_test(last.ptr, c.G_FILE_TEST_EXISTS) == 0) {
+            disk.path = b.doc.path;
+            changed = true;
+        }
+        if (changed) _ = v.writeStore(b.hash, a, disk);
         v.setBase(b, a, disk);
         const skipped = disk.annotations.len - b.stored.items.len;
         if (skipped > 0) v.toast("Skipped {d} stored annotation{s} that did not fit this document", .{ skipped, if (skipped == 1) "" else "s" });
     }
 
-    /// The store file's contents, or null when there is no file.
-    fn readStore(b: *const Buffer, a: std.mem.Allocator) !?store.File {
+    const Previous = struct {
+        hash: [64]u8,
+        file: store.File,
+        /// Whether `b` replaces that version on screen, so that it is
+        /// certainly the same document.
+        live: bool,
+    };
+
+    /// The store file of the version of the document before `b`: `replaced`, or
+    /// the last one written for a document at the same path.
+    fn previousStore(b: *const Buffer, a: std.mem.Allocator, replaced: ?[64]u8) ?Previous {
+        if (replaced) |h| if (!std.mem.eql(u8, &h, &b.hash.?)) {
+            if (readStore(h, a) catch null) |f| if (f.path.len > 0) return .{ .hash = h, .file = f, .live = true };
+        };
+        var best: ?Previous = null;
+        var best_time: i64 = 0;
+        for (otherVersions(b, a) catch return null) |o| {
+            const time = storeTime(o.hash);
+            if (best != null and time <= best_time) continue;
+            best = o;
+            best_time = time;
+        }
+        return best;
+    }
+
+    /// The store files written for other contents at the path of `b`.
+    fn otherVersions(b: *const Buffer, a: std.mem.Allocator) ![]const Previous {
+        var out: std.ArrayList(Previous) = .empty;
+        var dbuf: [4096]u8 = undefined;
+        const dir = try store.dirPath(&dbuf, std.mem.span(c.g_get_user_data_dir()));
+        const d = c.g_dir_open(dir.ptr, 0, null) orelse return out.items;
+        defer c.g_dir_close(d);
+        while (c.g_dir_read_name(d)) |name_c| {
+            const name = std.mem.span(name_c);
+            if (name.len != 64 + ".json".len or std.mem.startsWith(u8, name, &b.hash.?)) continue;
+            const hash = name[0..64].*;
+            const f = (readStore(hash, a) catch continue) orelse continue;
+            if (f.path.len == 0 or !samePath(f.path, b.doc.path)) continue;
+            try out.append(a, .{ .hash = hash, .file = f, .live = false });
+        }
+        return out.items;
+    }
+
+    /// Clears the path of the other versions of `b`, so that no later version
+    /// takes them over again. They keep their contents, for copies.
+    fn retireOthers(v: *Viewer, b: *Buffer, a: std.mem.Allocator) void {
+        b.retire_wanted = false;
+        for (otherVersions(b, a) catch return) |o| {
+            var f = o.file;
+            f.path = "";
+            if (!v.writeStore(o.hash, a, f)) b.retire_wanted = true;
+        }
+    }
+
+    /// When the store file for `hash` was written, in microseconds.
+    fn storeTime(hash: [64]u8) i64 {
         var pbuf: [4096]u8 = undefined;
-        const path = storePath(b, &pbuf) orelse return null;
+        const f = c.g_file_new_for_path((storePath(hash, &pbuf) orelse return 0).ptr);
+        defer c.g_object_unref(f);
+        const info = c.g_file_query_info(f, "time::modified,time::modified-usec", c.G_FILE_QUERY_INFO_NONE, null, null) orelse return 0;
+        defer c.g_object_unref(info);
+        const s: i64 = @intCast(c.g_file_info_get_attribute_uint64(info, "time::modified"));
+        return s * 1_000_000 + c.g_file_info_get_attribute_uint32(info, "time::modified-usec");
+    }
+
+    /// Gives `b` the annotations and bookmarks of `old`, each where its text
+    /// is now. False when they seem to belong to another document.
+    fn takeOver(v: *Viewer, b: *Buffer, a: std.mem.Allocator, old: Previous) bool {
+        var f = old.file;
+        var lost: std.ArrayList(u32) = .empty;
+        const found = v.carryOver(b, a, &f, &lost) catch {
+            v.toast("Out of memory", .{});
+            return false;
+        };
+        if (!old.live and found == 0 and lost.items.len > 0) {
+            v.toast("The annotations of the last document at this path do not fit this one", .{});
+            return false;
+        }
+        f.path = b.doc.path;
+        v.applyMerge(b, .{ .file = f, .incoming = f.annotations });
+        _ = v.fillAnchors(b, a, &f) catch false;
+        if (lost.items.len > 0) {
+            v.toast("{d} of {d} annotations and bookmarks not found in the new version, see p. {s}", .{ lost.items.len, f.annotations.len + f.bookmarks.len, pageList(a, lost.items) });
+        } else if (!old.live) v.toast("Took over the annotations and bookmarks of the previous version", .{});
+        if (v.writeStore(b.hash, a, f)) {
+            v.setBase(b, a, f);
+            v.retireOthers(b, a);
+        } else {
+            b.store_failed = true;
+            b.retire_wanted = true;
+        }
+        return true;
+    }
+
+    /// "3, 7, 12" for 0-based pages.
+    fn pageList(a: std.mem.Allocator, pages: []u32) []const u8 {
+        std.mem.sort(u32, pages, {}, std.sort.asc(u32));
+        var out: std.ArrayList(u8) = .empty;
+        var n: usize = 0;
+        for (pages, 0..) |p, i| {
+            if (i > 0 and pages[i - 1] == p) continue;
+            if (n == 5) {
+                out.appendSlice(a, " \u{2026}") catch {};
+                break;
+            }
+            out.appendSlice(a, std.fmt.allocPrint(a, "{s}{d}", .{ if (n > 0) ", " else "", p + 1 }) catch "") catch {};
+            n += 1;
+        }
+        return out.items;
+    }
+
+    /// Moves everything in `f`, made for another version, to where its text is
+    /// in `b`. Returns how many items were found. The others stay where they
+    /// were and keep their anchor, as a later version can have the text again;
+    /// `lost` gets their pages.
+    fn carryOver(v: *Viewer, b: *Buffer, a: std.mem.Allocator, f: *store.File, lost: *std.ArrayList(u32)) !usize {
+        const n = b.doc.pages.len;
+        const pages: FlatPages = .{ .v = v, .b = b, .a = a, .flats = try a.alloc(?carry.Flat, n) };
+        @memset(pages.flats, null);
+        const last: u32 = @intCast(n - 1);
+        var found: usize = 0;
+
+        const entries = try a.dupe(store.Entry, f.annotations);
+        var anchors: std.ArrayList(carry.Anchor) = .empty;
+        for (entries) |*e| {
+            const an = carry.find(f.anchors, e.id);
+            if (an) |x| if (try carry.locate(a, pages, n, x)) |hit| if (v.bufText(b, hit.page)) |pt| {
+                const size = b.doc.sizes[hit.page];
+                try anchors.append(a, try carry.moveAnnot(a, pt.*, size.w, size.h, e, x, hit));
+                found += 1;
+                continue;
+            };
+            const gone = e.page > last;
+            e.page = @min(e.page, last);
+            if (an == null or an.?.text.len > 0 or gone) try lost.append(a, e.page);
+            var x = an orelse continue;
+            x.page = e.page;
+            try anchors.append(a, x);
+        }
+        f.annotations = entries;
+        f.anchors = anchors.items;
+
+        const marks = try a.dupe(bmarks.Bookmark, f.bookmarks);
+        var mark_anchors: std.ArrayList(carry.Anchor) = .empty;
+        for (marks) |*m| {
+            const an = carry.find(f.bookmark_anchors, m.name);
+            if (an) |x| if (try carry.locate(a, pages, n, x)) |hit| if (v.bufText(b, hit.page)) |pt| {
+                try mark_anchors.append(a, try carry.moveMark(a, pt.*, m, x, hit));
+                found += 1;
+                continue;
+            };
+            const gone = m.page > last;
+            m.page = @min(m.page, last);
+            if (an == null or an.?.text.len > 0 or gone) try lost.append(a, m.page);
+            var x = an orelse continue;
+            x.page = m.page;
+            try mark_anchors.append(a, x);
+        }
+        f.bookmarks = marks;
+        f.bookmark_anchors = mark_anchors.items;
+        return found;
+    }
+
+    /// The pages of a buffer for `carry.locate`. Their full text is not kept,
+    /// as that of a long book takes a lot of memory.
+    const FlatPages = struct {
+        v: *Viewer,
+        b: *Buffer,
+        a: std.mem.Allocator,
+        flats: []?carry.Flat,
+
+        pub fn flat(self: FlatPages, i: usize) !carry.Flat {
+            if (self.flats[i]) |f| return f;
+            const f: carry.Flat = if (self.b.texts[i]) |pt| try .init(self.a, pt.chars) else blk: {
+                var pt = self.v.readText(self.b, i) catch break :blk .{};
+                defer pt.deinit(self.v.gpa);
+                break :blk try .init(self.a, pt.chars);
+            };
+            self.flats[i] = f;
+            return f;
+        }
+    };
+
+    /// Gives every item of `f`, which are in `b`, an anchor. Those in `f` that
+    /// still fit are kept. True when there are new ones.
+    fn fillAnchors(v: *Viewer, b: *Buffer, a: std.mem.Allocator, f: *store.File) !bool {
+        var added = false;
+        var anchors: std.ArrayList(carry.Anchor) = .empty;
+        for (f.annotations) |e| {
+            if (carry.find(f.anchors, e.id)) |an| if (an.fits(e.page, e.rect)) {
+                try anchors.append(a, an);
+                continue;
+            };
+            const pt = v.anchorText(b, e.page) orelse continue;
+            try anchors.append(a, try carry.ofAnnot(a, pt.*, b.doc.sizes[e.page].h, e));
+            added = true;
+        }
+        var marks: std.ArrayList(carry.Anchor) = .empty;
+        for (f.bookmarks) |m| {
+            if (carry.find(f.bookmark_anchors, m.name)) |an| if (an.fits(m.page, carry.markRect(m))) {
+                try marks.append(a, an);
+                continue;
+            };
+            const pt = v.anchorText(b, m.page) orelse continue;
+            try marks.append(a, try carry.ofMark(a, pt.*, m));
+            added = true;
+        }
+        f.anchors = anchors.items;
+        f.bookmark_anchors = marks.items;
+        return added;
+    }
+
+    /// The text of page `i`, or null when it cannot be trusted: Poppler reads
+    /// pages from the file, which may have changed.
+    fn anchorText(v: *Viewer, b: *Buffer, i: usize) ?*pagetext.PageText {
+        if (i >= b.texts.len) return null;
+        if ((b.outdated or b.file_touched) and b.texts[i] == null) return null;
+        return v.bufText(b, i);
+    }
+
+    /// The contents of the store file for `hash`, or null when there is none.
+    fn readStore(hash: ?[64]u8, a: std.mem.Allocator) !?store.File {
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(hash, &pbuf) orelse return null;
         var raw: [*c]u8 = null;
         var len: usize = 0;
         var gerr: [*c]c.GError = null;
@@ -914,17 +1156,9 @@ pub const Viewer = struct {
         return (try store.decode(a, raw[0..len])).value;
     }
 
-    /// Whether the store has something for `b`. It would stay behind on a
-    /// reload: another file content has another entry.
-    fn hasStoreFile(b: *const Buffer) bool {
-        var pbuf: [4096]u8 = undefined;
-        const path = storePath(b, &pbuf) orelse return false;
-        return c.g_file_test(path.ptr, c.G_FILE_TEST_EXISTS) != 0;
-    }
-
     fn removeStore(b: *const Buffer) void {
         var pbuf: [4096]u8 = undefined;
-        const path = storePath(b, &pbuf) orelse return;
+        const path = storePath(b.hash, &pbuf) orelse return;
         const f = c.g_file_new_for_path(path.ptr);
         defer c.g_object_unref(f);
         _ = c.g_file_delete(f, null, null);
@@ -968,17 +1202,19 @@ pub const Viewer = struct {
         var arena = std.heap.ArenaAllocator.init(v.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const merged = v.mergeStore(b, a) catch |e| {
+        var merged = v.mergeStore(b, a) catch |e| {
             v.toast("Cannot update the store: {s}", .{@errorName(e)});
             b.store_failed = true;
             return false;
         };
-        if (merged.annotations.len == 0 and merged.bookmarks.len == 0) removeStore(b) else if (!v.writeStore(b, a, merged)) {
+        _ = v.fillAnchors(b, a, &merged) catch false;
+        if (merged.annotations.len == 0 and merged.bookmarks.len == 0) removeStore(b) else if (!v.writeStore(b.hash, a, merged)) {
             b.store_failed = true;
             return true;
         }
         b.store_failed = false;
         v.setBase(b, a, merged);
+        if (b.retire_wanted) v.retireOthers(b, a);
         return true;
     }
 
@@ -986,14 +1222,19 @@ pub const Viewer = struct {
         const mine = try exportStored(b, a);
         // No file: nothing was stored yet, or a `:w` elsewhere retired it.
         // The latter must not drop what this window shows.
-        const disk = try readStore(b, a) orelse return mine;
+        const disk = try readStore(b.hash, a) orelse return mine;
         const base: store.Base = .{
             .mine = if (b.base_mine) |s| (try store.decode(a, s)).value else .{},
             .disk = if (b.base_disk) |s| (try store.decode(a, s)).value else .{},
         };
         const m = try store.merge(a, base, mine, disk);
         v.applyMerge(b, m);
-        return m.file;
+        var f = m.file;
+        f.anchors = disk.anchors;
+        f.bookmark_anchors = disk.bookmark_anchors;
+        // A new version took this entry over, so it is not the last one.
+        if (disk.path.len == 0 and changedOnDisk(b)) f.path = "";
+        return f;
     }
 
     /// Makes `b` show the merged state.
@@ -1052,12 +1293,15 @@ pub const Viewer = struct {
         b.clearBase(v.gpa);
         const mine = exportStored(b, a) catch return;
         b.base_mine = store.encode(v.gpa, mine) catch return;
-        b.base_disk = store.encode(v.gpa, disk) catch return;
+        var items = disk;
+        items.anchors = &.{};
+        items.bookmark_anchors = &.{};
+        b.base_disk = store.encode(v.gpa, items) catch return;
     }
 
-    fn writeStore(v: *Viewer, b: *const Buffer, a: std.mem.Allocator, f: store.File) bool {
+    fn writeStore(v: *Viewer, hash: ?[64]u8, a: std.mem.Allocator, f: store.File) bool {
         var pbuf: [4096]u8 = undefined;
-        const path = storePath(b, &pbuf) orelse return false;
+        const path = storePath(hash, &pbuf) orelse return false;
         const text = store.encode(a, f) catch {
             v.toast("Out of memory", .{});
             return false;
@@ -1116,7 +1360,7 @@ pub const Viewer = struct {
         v.toast("Reloaded", .{});
         const path = v.gpa.dupeSentinel(u8, old.doc.path, 0) catch return;
         defer v.gpa.free(path);
-        const b = v.loadBuffer(path.ptr) orelse return;
+        const b = v.loadBuffer(path.ptr, old.hash) orelse return;
         const n = b.doc.pages.len;
         if (old.pos) |p| b.pos = p.within(n);
         for (v.panes.items) |q| {
@@ -3062,12 +3306,19 @@ pub const Viewer = struct {
     // ── text selection (visual mode) ────────────────────────────────────
 
     fn pageText(v: *Viewer, l: *Loaded, i: usize) ?*pagetext.PageText {
-        if (l.buf.texts[i] == null) {
-            var pt = l.buf.doc.pageText(i) catch return null;
-            defer pt.deinit(v.gpa);
-            l.buf.texts[i] = columns.readingOrder(v.gpa, pt) catch return null;
-        }
-        return &l.buf.texts[i].?;
+        return v.bufText(l.buf, i);
+    }
+
+    fn bufText(v: *Viewer, b: *Buffer, i: usize) ?*pagetext.PageText {
+        if (b.texts[i] == null) b.texts[i] = v.readText(b, i) catch return null;
+        return &b.texts[i].?;
+    }
+
+    /// The text of page `i` in reading order, owned by the caller.
+    fn readText(v: *Viewer, b: *Buffer, i: usize) !pagetext.PageText {
+        var pt = try b.doc.pageText(i);
+        defer pt.deinit(v.gpa);
+        return columns.readingOrder(v.gpa, pt);
     }
 
     fn startVisual(v: *Viewer) void {
@@ -5928,6 +6179,17 @@ fn changedOnDisk(b: *const Buffer) bool {
 /// `path` with symlinks resolved, or `path` itself when it does not exist.
 fn realPath(path: [:0]const u8, buf: *[std.c.PATH_MAX]u8) [:0]const u8 {
     return std.mem.span(std.c.realpath(path.ptr, buf) orelse return path);
+}
+
+/// Whether both paths lead to the same file, or would if it existed.
+fn samePath(x: []const u8, y: []const u8) bool {
+    var xz: [4096]u8 = undefined;
+    var yz: [4096]u8 = undefined;
+    var xr: [std.c.PATH_MAX]u8 = undefined;
+    var yr: [std.c.PATH_MAX]u8 = undefined;
+    const xs = std.fmt.bufPrintSentinel(&xz, "{s}", .{x}, 0) catch return false;
+    const ys = std.fmt.bufPrintSentinel(&yz, "{s}", .{y}, 0) catch return false;
+    return std.mem.eql(u8, realPath(xs, &xr), realPath(ys, &yr));
 }
 
 /// A random id for a new stored annotation.

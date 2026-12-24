@@ -1,10 +1,12 @@
 //! Sidecar annotation store. Annotations and bookmarks made in zpdf are kept
 //! in one JSON file per document, named after the SHA-256 of the file's bytes,
-//! so they follow the content when the file is moved, renamed or copied. The
+//! so they follow the content when the file is moved, renamed or copied. A new
+//! version of the file at the same path takes them over (see `carry.zig`). The
 //! PDF itself only changes on `:w`.
 const std = @import("std");
 const config = @import("config.zig");
 const bmarks = @import("bookmarks.zig");
+const carry = @import("carry.zig");
 
 pub const version: u32 = 3;
 
@@ -40,10 +42,16 @@ pub const Entry = struct {
 
 pub const File = struct {
     version: u32 = version,
-    /// Where the document was last opened. Informational only.
+    /// Where the document was last opened. A new version of the document at
+    /// this path takes the annotations and bookmarks over; `path` is then
+    /// empty here.
     path: []const u8 = "",
     annotations: []const Entry = &.{},
     bookmarks: []const bmarks.Bookmark = &.{},
+    /// The text at each annotation and bookmark, to find it in a new version.
+    /// `merge` leaves these to the caller.
+    anchors: []const carry.Anchor = &.{},
+    bookmark_anchors: []const carry.Anchor = &.{},
 };
 
 /// Lower-case hex SHA-256 of `data`.

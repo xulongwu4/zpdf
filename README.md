@@ -161,9 +161,23 @@ about half a second after the last write and keeps your position. An incomplete 
 While you type a command, select text, draw or have a list open, the reload waits until you are done.
 A reload clears the search and the jump list, like `R`.
 
-A document with stored annotations, bookmarks or unsaved changes is not reloaded by itself, because
-they belong to the old version (see [Saving](#saving)). The status bar shows "changed on disk"
-instead, and `R` loads the new version.
+Annotations and bookmarks in the store (see [Saving](#saving)) move to the new version, also when
+zpdf was closed while the file changed:
+
+- A highlight, underline or strikeout goes to where its text is now, on any page. If the text occurs
+  more than once, the words around it decide. If only part of the text was edited, it is found by its
+  start and end.
+- Notes, text boxes, drawings and bookmarks move with the closest line of text.
+- If the text is gone, the item stays at its old place and a message lists the pages of such items.
+  zpdf remembers the text, so the item moves back to it when a later version has it again.
+- If none of the text is in a file that you open, zpdf assumes that it is another document and leaves
+  the annotations in the store.
+
+Annotations that `:w` has written into the PDF are part of that file, so they are lost when another
+program overwrites it. Do not use `:w` on a PDF that you still rebuild.
+
+A document with unsaved changes (filled dot) is not reloaded by itself. The status bar shows "changed
+on disk" instead, and `R` loads the new version.
 
 ## Bookmarks
 
@@ -276,9 +290,9 @@ PDF until you run `:w`.
 - `:w` follows symlinks and keeps the permissions of the file it overwrites.
 - You can open the same PDF in several zpdf windows. Each save combines the changes from all of them;
   a window shows the others' changes the next time it saves something itself.
-- If the PDF's contents change (for example, another program saves it), its hash changes and the
-  stored annotations and bookmarks no longer load for it. zpdf keeps showing the old version until
-  you press `R`.
+- If another program changes the PDF, its hash changes. The new version at the same path takes over
+  the stored annotations and bookmarks (see [Files that change on disk](#files-that-change-on-disk)).
+  The entry of the old version stays in the store, for copies of that version.
 
 Annotations that were already in the PDF are not stored. Editing, moving or deleting them changes
 the PDF itself, so it needs `:w`. A filled dot after the file name (and in the tab) means there
@@ -421,6 +435,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |
 | `src/search.zig` | order in which a search goes through the pages |
+| `src/carry.zig` | finds the text of annotations and bookmarks in a new version of the document |
 | `src/refs.zig` | references in the text and their places |
 | `src/theme.zig` | colors, fonts, CSS |
 | `src/c.h` | C headers translated with `addTranslateC` |

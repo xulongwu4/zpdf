@@ -10,6 +10,7 @@ test {
     _ = @import("complete.zig");
     _ = @import("ink.zig");
     _ = @import("store.zig");
+    _ = @import("carry.zig");
     _ = @import("bookmarks.zig");
     _ = @import("jumps.zig");
     _ = @import("search.zig");
