@@ -154,6 +154,15 @@ The position is saved within 5 seconds of scrolling and when the document closes
 store, the file is named after the hash of the document's contents. `:w` keeps the position. If
 another program changes the document, it opens at the top. Zoom and horizontal scroll are not saved.
 
+## Password-protected PDFs
+
+zpdf asks for the password in the status bar. Press Enter to open the document or Esc to cancel. If
+you open several protected files, it asks for them one after another. The password is kept in memory
+while the document is open, so that a reload does not ask again, and it is never saved.
+
+`:w` keeps the encryption and the password. The annotation store is not encrypted: it holds your
+annotations and the text next to them, also for a protected PDF.
+
 ## Files that change on disk
 
 When another program writes a new version of an open PDF, for example a LaTeX build, zpdf reloads it

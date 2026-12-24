@@ -412,11 +412,18 @@ pub const Document = struct {
     /// The DjVu file whose pages are shown, or null for a PDF. `doc` then
     /// has blank pages of the same sizes, which hold the annotations.
     djvu: ?djvu.File = null,
+    /// What the document was opened with, for opening its next version.
+    password: ?[:0]u8 = null,
 
-    pub fn open(gpa: std.mem.Allocator, path: [*:0]const u8, err_buf: []u8) !Document {
+    /// Fails with `error.Encrypted` when `password` is missing or wrong.
+    pub fn open(gpa: std.mem.Allocator, path: [*:0]const u8, password: ?[]const u8, err_buf: []u8) !Document {
         const file = c.g_file_new_for_commandline_arg(path);
         defer c.g_object_unref(file);
         var gerr: [*c]c.GError = null;
+        const password_z = if (password) |p| try gpa.dupeSentinel(u8, p, 0) else null;
+        errdefer freePassword(gpa, password_z);
+        const arg = if (password) |p| try popplerPassword(gpa, p) else null;
+        defer freePassword(gpa, arg);
         // A DjVu file opens as a blank PDF of the same page sizes, which
         // holds the annotations; its pages are drawn from the DjVu file.
         var dj: ?djvu.File = null;
@@ -424,12 +431,13 @@ pub const Document = struct {
         const opened = if (isDjvu(file)) blk: {
             dj = try openDjvu(gpa, file, err_buf);
             break :blk try blankDoc(gpa, &dj.?, &gerr);
-        } else c.poppler_document_new_from_gfile(file, null, null, &gerr);
+        } else c.poppler_document_new_from_gfile(file, if (arg) |p| p.ptr else null, null, &gerr);
         const doc = opened orelse {
+            const encrypted = c.g_error_matches(gerr, c.poppler_error_quark(), c.POPPLER_ERROR_ENCRYPTED) != 0;
             const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
             _ = std.fmt.bufPrint(err_buf, "{s}\x00", .{msg}) catch {};
             if (gerr) |e| c.g_error_free(e);
-            return error.OpenFailed;
+            return if (encrypted) error.Encrypted else error.OpenFailed;
         };
         errdefer c.g_object_unref(doc);
 
@@ -474,6 +482,7 @@ pub const Document = struct {
             .title = title,
             .outline = &.{},
             .djvu = dj,
+            .password = password_z,
         };
         self.outline = (if (self.djvu) |*d| d.outline(gpa) else self.loadOutline()) catch &.{};
         return self;
@@ -492,6 +501,7 @@ pub const Document = struct {
         self.gpa.free(self.sizes);
         self.gpa.free(self.path);
         self.gpa.free(self.title);
+        freePassword(self.gpa, self.password);
     }
 
     /// Renders page `i` at `scale` device pixels per point, in its own
@@ -1247,6 +1257,32 @@ pub const Document = struct {
         }
     }
 };
+
+/// Wipes and frees a password.
+pub fn freePassword(gpa: std.mem.Allocator, password: ?[:0]u8) void {
+    const p = password orelse return;
+    std.crypto.secureZero(u8, p);
+    gpa.free(p);
+}
+
+/// `password` in the form poppler-glib needs. It converts the password to
+/// Latin-1 and crashes when that is not possible. Such a password only works
+/// as UTF-8, so each byte is passed as the Latin-1 character it converts to.
+fn popplerPassword(gpa: std.mem.Allocator, password: []const u8) ![:0]u8 {
+    const latin1 = for (password) |b| {
+        // The first byte of every character above U+00FF.
+        if (b >= 0xC4) break false;
+    } else true;
+    if (latin1) return gpa.dupeSentinel(u8, password, 0);
+    const out = try gpa.alloc(u8, password.len * 2);
+    defer {
+        std.crypto.secureZero(u8, out);
+        gpa.free(out);
+    }
+    var n: usize = 0;
+    for (password) |b| n += std.unicode.utf8Encode(b, out[n..]) catch unreachable;
+    return gpa.dupeSentinel(u8, out[0..n], 0);
+}
 
 /// Permission bits of `f`, or null when it does not exist.
 fn fileMode(f: ?*c.GFile) ?std.c.mode_t {

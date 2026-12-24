@@ -30,7 +30,13 @@ const max_render_px: f64 = 40e6;
 const zoom_min: f64 = 10;
 const zoom_max: f64 = 800;
 
-const Mode = enum { normal, command, search, outline, hints, help, visual, note, annots, figures, bookmarks, recent, move, thumbs, draw };
+const Mode = enum { normal, command, search, password, outline, hints, help, visual, note, annots, figures, bookmarks, recent, move, thumbs, draw };
+
+/// Where a document goes when it is opened.
+const Place = enum { pane, tab, rows, cols, reload };
+
+/// A document that needs a password before it can open.
+const Locked = struct { path: [:0]u8, place: Place };
 
 /// Draw-mode tools.
 const Tool = enum {
@@ -440,6 +446,10 @@ pub const Viewer = struct {
     cfg: config.Config = .{},
     line: [2048]u8 = undefined,
     line_len: usize = 0,
+    /// Documents waiting for a password; the prompt is for the first one.
+    locked: std.ArrayList(Locked) = .empty,
+    /// The password just typed, while the document is opened with it.
+    password: ?[]const u8 = null,
     /// Tab completion on the command line: the candidates (owned by
     /// `comp_arena`), the selected one (null before the first cycle), where
     /// the completed word starts, and the first candidate shown.
@@ -768,6 +778,8 @@ pub const Viewer = struct {
         v.gpa.free(v.figures);
         v.stroke.deinit(v.gpa);
         v.strokes.deinit(v.gpa);
+        for (v.locked.items) |x| v.gpa.free(x.path);
+        v.locked.deinit(v.gpa);
         v.comp_arena.deinit();
         v.recent_arena.deinit();
         v.freeFonts();
@@ -783,7 +795,7 @@ pub const Viewer = struct {
 
     /// Opens `path` in the focused pane.
     pub fn openPath(v: *Viewer, path: [*:0]const u8) bool {
-        if (!v.openInto(v.p, path)) return false;
+        if (!v.openInto(v.p, path, .pane)) return false;
         v.resetMode();
         v.updateTitle();
         v.queueDraw();
@@ -791,8 +803,9 @@ pub const Viewer = struct {
     }
 
     /// Shows `path` in `p`, sharing the buffer when another pane has it open.
-    fn openInto(v: *Viewer, p: *Pane, path: [*:0]const u8) bool {
-        const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path, null) orelse return false;
+    /// `place` is where to put it once unlocked, if it needs a password.
+    fn openInto(v: *Viewer, p: *Pane, path: [*:0]const u8, place: Place) bool {
+        const b = v.findBuffer(std.mem.span(path)) orelse v.loadBuffer(path, place, null) orelse return false;
         if (v.attach(p, b)) {
             p.pending_anchor = b.pos;
             addRecent(b);
@@ -808,11 +821,12 @@ pub const Viewer = struct {
         return null;
     }
 
-    /// `replaced` is the store key of the version that a reload replaces.
-    fn loadBuffer(v: *Viewer, path: [*:0]const u8, replaced: ?[64]u8) ?*Buffer {
+    /// `old` is the version that a reload replaces.
+    fn loadBuffer(v: *Viewer, path: [*:0]const u8, place: Place, old: ?*const Buffer) ?*Buffer {
         var err = std.mem.zeroes([512]u8);
-        var opened = Document.open(v.gpa, path, &err) catch {
-            v.toast("Cannot open: {s}", .{std.mem.sliceTo(&err, 0)});
+        const password = v.password orelse if (old) |o| o.doc.password else null;
+        var opened = Document.open(v.gpa, path, password, &err) catch |e| {
+            if (e == error.Encrypted) v.addLocked(std.mem.span(path), place) else v.toast("Cannot open: {s}", .{std.mem.sliceTo(&err, 0)});
             return null;
         };
         const n = opened.pages.len;
@@ -843,9 +857,55 @@ pub const Viewer = struct {
         @memset(thumb_cache, null);
         b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
         v.watch(b);
-        v.loadStore(b, replaced);
+        v.loadStore(b, if (old) |o| o.hash else null);
         b.loadPos(v.gpa);
         return b;
+    }
+
+    /// Asks for the password of `path`, again if one was just tried. The
+    /// prompt starts in `onIdle`, because callers still reset the mode.
+    fn addLocked(v: *Viewer, path: []const u8, place: Place) void {
+        const owned = v.gpa.dupeSentinel(u8, path, 0) catch return v.toast("Out of memory", .{});
+        const at = if (v.password != null) 0 else v.locked.items.len;
+        v.locked.insert(v.gpa, at, .{ .path = owned, .place = place }) catch {
+            v.gpa.free(owned);
+            return v.toast("Out of memory", .{});
+        };
+        // The prompt names the document, so drop a message like "Reloaded".
+        if (v.password != null) v.toast("Wrong password", .{}) else v.toast_len = 0;
+        v.wakeIdle();
+    }
+
+    /// Opens the first locked document with the password on the input line.
+    fn unlock(v: *Viewer) void {
+        const x = v.locked.items[0];
+        const password = v.gpa.dupeSentinel(u8, v.line[0..v.line_len], 0) catch return v.toast("Out of memory", .{});
+        defer docmod.freePassword(v.gpa, password);
+        _ = v.locked.orderedRemove(0);
+        defer v.gpa.free(x.path);
+        v.endPassword();
+        v.password = password;
+        defer v.password = null;
+        switch (x.place) {
+            .pane => _ = v.openPath(x.path.ptr),
+            .tab => _ = v.newTab(x.path.ptr),
+            .rows, .cols => v.splitPane(x.place == .cols, x.path.ptr),
+            .reload => if (v.findBuffer(x.path)) |b| v.reloadBuffer(b),
+        }
+    }
+
+    /// Gives up on the document that the prompt is for.
+    fn skipLocked(v: *Viewer) void {
+        v.gpa.free(v.locked.orderedRemove(0).path);
+        v.endPassword();
+    }
+
+    /// Closes the prompt. `onIdle` opens it for the next locked document.
+    fn endPassword(v: *Viewer) void {
+        std.crypto.secureZero(u8, &v.line);
+        v.line_len = 0;
+        v.mode = .normal;
+        v.wakeIdle();
     }
 
     /// Follows changes to `b`'s file. Without a monitor, `R` still works.
@@ -1340,6 +1400,7 @@ pub const Viewer = struct {
 
     /// Back to normal mode, dropping mode state tied to the old pane or document.
     fn resetMode(v: *Viewer) void {
+        if (v.mode == .password) v.skipLocked();
         v.clearPreview();
         v.endMove(false);
         v.mode = .normal;
@@ -1360,7 +1421,7 @@ pub const Viewer = struct {
         v.toast("Reloaded", .{});
         const path = v.gpa.dupeSentinel(u8, old.doc.path, 0) catch return;
         defer v.gpa.free(path);
-        const b = v.loadBuffer(path.ptr, old.hash) orelse return;
+        const b = v.loadBuffer(path.ptr, .reload, old) orelse return;
         const n = b.doc.pages.len;
         if (old.pos) |p| b.pos = p.within(n);
         for (v.panes.items) |q| {
@@ -1451,7 +1512,7 @@ pub const Viewer = struct {
         };
         t.* = .{ .root = p.node, .focus = p };
         p.tab = t;
-        if (path) |pa| if (!v.openInto(p, pa)) {
+        if (path) |pa| if (!v.openInto(p, pa, .tab)) {
             v.dropPane(p);
             v.gpa.destroy(t);
             return false;
@@ -1495,7 +1556,7 @@ pub const Viewer = struct {
             return v.toast("Out of memory", .{});
         };
         if (path) |pa| {
-            if (!v.openInto(p, pa)) {
+            if (!v.openInto(p, pa, if (cols) .cols else .rows)) {
                 v.gpa.destroy(parent);
                 return v.dropPane(p);
             }
@@ -2327,7 +2388,7 @@ pub const Viewer = struct {
         }
         switch (v.mode) {
             .normal => v.normalKey(key),
-            .command, .search, .note => v.lineKey(key),
+            .command, .search, .password, .note => v.lineKey(key),
             .outline => v.outlineKey(key),
             .visual => v.visualKey(key),
             .annots => v.annotsKey(key),
@@ -2453,11 +2514,14 @@ pub const Viewer = struct {
         };
         v.endCompletion();
         if (key.special) |s| switch (s) {
-            .escape => if (v.mode == .note) v.cancelNote() else {
-                v.mode = .normal;
+            .escape => switch (v.mode) {
+                .note => v.cancelNote(),
+                .password => v.skipLocked(),
+                else => v.mode = .normal,
             },
             .enter => {
                 const m = v.mode;
+                if (m == .password) return if (v.line_len > 0) v.unlock();
                 v.mode = .normal;
                 const text_ = v.line[0..v.line_len];
                 switch (m) {
@@ -2469,7 +2533,7 @@ pub const Viewer = struct {
             .up, .down => if (v.mode == .note and v.isTextNote()) v.textSize(if (s == .up) 1 else -1),
             .backspace => {
                 if (v.line_len == 0) {
-                    if (v.mode != .note) v.mode = .normal;
+                    if (v.mode != .note and v.mode != .password) v.mode = .normal;
                     return;
                 }
                 var i = v.line_len - 1;
@@ -5671,6 +5735,22 @@ pub const Viewer = struct {
 
         const pad: f64 = 14;
         switch (v.mode) {
+            .password => {
+                const tip = "\u{21b5} open   esc cancel";
+                const tip_w = measure(cr, tip, v.f_ui);
+                var lbuf: [512]u8 = undefined;
+                const name = std.fs.path.basename(v.locked.items[0].path);
+                const label = std.fmt.bufPrint(&lbuf, "Password for {s}", .{name}) catch "Password";
+                const px = pad + drawText(cr, label, v.f_bold, pad, mid, theme.match, 1, @max(40, w * 0.5)) + 10;
+                const dots: [32][3]u8 = @splat("\u{2022}".*);
+                const n = std.unicode.utf8CountCodepoints(v.line[0..v.line_len]) catch v.line_len;
+                const tw = drawText(cr, std.mem.sliceAsBytes(dots[0..@min(n, dots.len)]), v.f_mono, px, mid, theme.fg, 1, null);
+                setColor(cr, theme.accent, 0.9);
+                c.cairo_rectangle(cr, px + tw + 1, mid - 8, 2, 16);
+                c.cairo_fill(cr);
+                _ = drawText(cr, tip, v.f_ui, w - pad - tip_w, mid, theme.muted, 1, null);
+                return;
+            },
             .command, .search, .note => {
                 const text_note = v.mode == .note and v.isTextNote();
                 var tbuf: [128]u8 = undefined;
@@ -6639,6 +6719,11 @@ fn onTick(_: [*c]c.GtkWidget, clock: ?*c.GdkFrameClock, data: c.gpointer) callco
 
 fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
+    if (v.locked.items.len > 0 and v.mode != .password) {
+        v.resetMode();
+        v.beginLine(.password);
+        v.queueDraw();
+    }
     const saved = v.p;
     defer v.p = saved;
     for (v.panes.items) |q| {

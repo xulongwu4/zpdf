@@ -17,7 +17,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const [:0]const u8) u8 {
         return 2;
     }
     var err: [256]u8 = undefined;
-    var doc = Document.open(gpa, args[1].ptr, &err) catch {
+    var doc = Document.open(gpa, args[1].ptr, null, &err) catch {
         std.debug.print("zpdf: cannot open {s}: {s}\n", .{ args[1], std.mem.sliceTo(&err, 0) });
         return 1;
     };
