@@ -5150,7 +5150,8 @@ pub const Viewer = struct {
         for (v.p.matches.items, 0..) |m, mi| {
             if (m.page != i) continue;
             const current = v.p.match_idx == mi;
-            roundRect(cr, x + m.rect.x * ppu - 1.5, y + m.rect.y * ppu - 1.5, m.rect.w * ppu + 3, m.rect.h * ppu + 3, 3);
+            for ([_]?L.Rect{ m.rect, m.rest }) |part| if (part) |b|
+                roundRect(cr, x + b.x * ppu - 1.5, y + b.y * ppu - 1.5, b.w * ppu + 3, b.h * ppu + 3, 3);
             if (current) {
                 setColor(cr, theme.accent, 0.35);
                 c.cairo_fill_preserve(cr);

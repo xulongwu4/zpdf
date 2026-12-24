@@ -588,13 +588,14 @@ pub const Document = struct {
         if (self.djvu != null) {
             var pt = try self.pageText(i);
             defer pt.deinit(self.gpa);
-            var rects: std.ArrayList(layout.Rect) = .empty;
-            defer rects.deinit(self.gpa);
-            try pt.find(self.gpa, std.mem.span(query), if (case_sensitive) sameCase else lowerCase, &rects);
-            for (rects.items) |r| try out.append(self.gpa, .{ .page = i, .rect = r });
+            var hits: std.ArrayList(text_mod.PageText.Hit) = .empty;
+            defer hits.deinit(self.gpa);
+            try pt.find(self.gpa, std.mem.span(query), if (case_sensitive) sameCase else lowerCase, &hits);
+            for (hits.items) |h| try out.append(self.gpa, .{ .page = i, .rect = h.rect, .rest = h.rest });
             return;
         }
-        var flags: c.PopplerFindFlags = c.POPPLER_FIND_DEFAULT;
+        // Finds phrases on two lines, and words hyphenated at the end of a line.
+        var flags: c.PopplerFindFlags = c.POPPLER_FIND_MULTILINE;
         if (case_sensitive) flags |= c.POPPLER_FIND_CASE_SENSITIVE;
         // A page object keeps its text, which adds up in a long document.
         const page = c.poppler_document_get_page(self.doc, @intCast(i)) orelse return error.NoSuchPage;
@@ -602,9 +603,12 @@ pub const Document = struct {
         const list = c.poppler_page_find_text_with_options(page, query, flags);
         defer c.g_list_free_full(list, @ptrCast(&c.poppler_rectangle_free));
         var it = list;
+        var continued = false;
         while (it != null) : (it = it.*.next) {
             const r: *c.PopplerRectangle = @ptrCast(@alignCast(it.*.data));
-            try out.append(self.gpa, .{ .page = i, .rect = self.flip(i, r.*) });
+            const rect = self.flip(i, r.*);
+            if (continued) out.items[out.items.len - 1].rest = rect else try out.append(self.gpa, .{ .page = i, .rect = rect });
+            continued = c.poppler_rectangle_find_get_match_continued(r) != 0;
         }
     }
 

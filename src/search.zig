@@ -3,7 +3,12 @@
 const std = @import("std");
 const layout = @import("layout.zig");
 
-pub const Match = struct { page: usize, rect: layout.Rect };
+pub const Match = struct {
+    page: usize,
+    rect: layout.Rect,
+    /// The part on the next line, when the match runs over a line break.
+    rest: ?layout.Rect = null,
+};
 
 pub const Scan = struct {
     /// Position on screen when the search started.

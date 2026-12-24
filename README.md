@@ -39,7 +39,7 @@ the application launcher.
 | `p` | preview a link by its hint label; `j` / `k` scroll, Enter follows, Esc dismisses |
 | `+` `-` `z` | zoom in / out / 100% |
 | `s` `a` `c` | fit width / fit page / fit column |
-| `/`, `n` `N` | search (smart case), next / previous match; a long document is searched from the current page on while you read |
+| `/`, `n` `N` | search (smart case), next / previous match; a long document is searched from the current page on while you read. In a PDF, a match can continue on the next line, but not on a third |
 | `i` or `^r` | dark pages (recolor that keeps hues) |
 | `^v` | paste into the search, command, comment or password prompt; line breaks become spaces |
 | `F` | fullscreen |
