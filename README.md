@@ -259,6 +259,12 @@ PDF until you run `:w`.
   store that are not yet in the PDF.
 - `:w` writes all annotations into the PDF and then removes them from the store, since the annotations
   are now part of the file. `:w <path>` writes a copy and keeps the store entry.
+- If another program changed the PDF since you opened it, `:w` refuses to overwrite it. Use `:w!` to
+  overwrite it anyway, or `:w <path>` to save a copy. Both fail if the other program wrote into the
+  same file instead of replacing it, because zpdf can then no longer read the version you opened.
+- `:w` follows symlinks and keeps the permissions of the file it overwrites.
+- You can open the same PDF in several zpdf windows. Each save combines the changes from all of them;
+  a window shows the others' changes the next time it saves something itself.
 - If the PDF's contents change (for example, another program saves it), its hash changes and the
   stored annotations and bookmarks no longer load for it.
 
@@ -369,7 +375,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:dark`, `:toc`, `:fs`, `:annots`, `:figures`, `:bmarks`, `:help` | toggles and panels |
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
-| `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane) |
+| `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane); add `!` to overwrite a file that changed on disk |
 | `:export [path]` | write highlighted text and comments to a Markdown file |
 | `:q`, `:q!` | close the pane; quits after the last one |
 | `:qa`, `:qa!` | quit |

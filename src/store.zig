@@ -10,6 +10,9 @@ pub const version: u32 = 3;
 
 /// A stored annotation, in PDF coordinates (points, origin bottom-left).
 pub const Entry = struct {
+    /// Identifies the annotation in every window that has it. `decode` fills
+    /// it in for files written before entries had one.
+    id: []const u8 = "",
     page: u32,
     type: Type,
     /// x1, y1, x2, y2.
@@ -91,11 +94,10 @@ pub fn encode(gpa: std.mem.Allocator, f: File) ![]u8 {
 }
 
 pub fn decode(gpa: std.mem.Allocator, text: []const u8) !std.json.Parsed(File) {
-    const p = try std.json.parseFromSlice(File, gpa, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-    if (p.value.version > version) {
-        p.deinit();
-        return error.UnsupportedVersion;
-    }
+    var p = try std.json.parseFromSlice(File, gpa, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    errdefer p.deinit();
+    if (p.value.version > version) return error.UnsupportedVersion;
+    p.value.annotations = try fillIds(p.arena.allocator(), p.value.annotations);
     return p;
 }
 
@@ -107,7 +109,194 @@ pub fn parseColor(s: ?[]const u8) ?[3]u8 {
     return config.parseColor(s orelse return null);
 }
 
+pub const id_len = 16;
+
+/// Gives entries without a usable id one made from their content, so that all
+/// windows reading the same file agree on it.
+fn fillIds(a: std.mem.Allocator, entries: []const Entry) ![]const Entry {
+    const out = try a.dupe(Entry, entries);
+    for (out, 0..) |*e, i| {
+        if (e.id.len == id_len) continue;
+        // Identical annotations are told apart by their order.
+        var nth: usize = 0;
+        for (entries[0..i]) |p| nth += @intFromBool(same(p, entries[i]));
+        const text = try std.fmt.allocPrint(a, "{d}{s}", .{ nth, try std.json.Stringify.valueAlloc(a, entries[i], .{}) });
+        e.id = try a.dupe(u8, digest(text)[0..id_len]);
+    }
+    return out;
+}
+
+/// Deep equality; slices compare by content.
+fn same(a: anytype, b: @TypeOf(a)) bool {
+    switch (@typeInfo(@TypeOf(a))) {
+        .@"struct" => |s| {
+            inline for (s.field_names) |f| if (!same(@field(a, f), @field(b, f))) return false;
+            return true;
+        },
+        .pointer, .array => {
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| if (!same(x, y)) return false;
+            return true;
+        },
+        .optional => return if (a) |x| (if (b) |y| same(x, y) else false) else b == null,
+        else => return a == b,
+    }
+}
+
+/// What a window and the store file held when they were last in step. The two
+/// are kept apart because an annotation read back from poppler can differ
+/// slightly from the entry it was made from.
+pub const Base = struct { mine: File = .{}, disk: File = .{} };
+
+pub const Merged = struct {
+    file: File,
+    /// Entries of `file` that this window lacks or has an outdated version of.
+    incoming: []const Entry,
+};
+
+/// Combines this window's state with a store file that other windows may have
+/// written since `base`. Additions, edits and deletions from both sides are
+/// kept. When both changed the same item, an edit beats a deletion by another
+/// window, and this window's change wins otherwise.
+pub fn merge(a: std.mem.Allocator, base: Base, mine: File, disk: File) !Merged {
+    var incoming: std.ArrayList(Entry) = .empty;
+    var marks: std.ArrayList(bmarks.Bookmark) = .empty;
+    var out = mine;
+    out.annotations = try mergeItems(Entry, "id", a, base.mine.annotations, base.disk.annotations, mine.annotations, disk.annotations, &incoming);
+    out.bookmarks = try mergeItems(bmarks.Bookmark, "name", a, base.mine.bookmarks, base.disk.bookmarks, mine.bookmarks, disk.bookmarks, &marks);
+    return .{ .file = out, .incoming = incoming.items };
+}
+
+fn mergeItems(
+    comptime T: type,
+    comptime key: []const u8,
+    a: std.mem.Allocator,
+    base_mine: []const T,
+    base_disk: []const T,
+    mine: []const T,
+    disk: []const T,
+    incoming: *std.ArrayList(T),
+) ![]const T {
+    const Index = struct {
+        map: std.StringHashMapUnmanaged(T) = .empty,
+        fn init(al: std.mem.Allocator, items: []const T) !@This() {
+            var self: @This() = .{};
+            for (items) |x| try self.map.put(al, @field(x, key), x);
+            return self;
+        }
+        /// Whether `x` differs from the indexed item; true when there is none.
+        fn changed(self: @This(), x: T) bool {
+            return if (self.map.get(@field(x, key))) |y| !same(x, y) else true;
+        }
+    };
+    const was_mine: Index = try .init(a, base_mine);
+    const was_disk: Index = try .init(a, base_disk);
+    const on_disk: Index = try .init(a, disk);
+    const here: Index = try .init(a, mine);
+    var out: std.ArrayList(T) = .empty;
+    for (mine) |x| {
+        const k = @field(x, key);
+        const edited = was_mine.changed(x);
+        if (on_disk.map.get(k)) |d| {
+            const theirs = !edited and was_disk.changed(d);
+            if (theirs) try incoming.append(a, d);
+            try out.append(a, if (theirs) d else x);
+        } else if (edited or !was_disk.map.contains(k)) try out.append(a, x);
+    }
+    for (disk) |d| {
+        const k = @field(d, key);
+        if (here.map.contains(k) or was_mine.map.contains(k)) continue;
+        try incoming.append(a, d);
+        try out.append(a, d);
+    }
+    return out.items;
+}
+
 const t = std.testing;
+
+/// `spec` lists annotations as id letter and page digit, bookmarks as '\'',
+/// name and page digit: "a1b2'm3".
+fn testFile(a: std.mem.Allocator, spec: []const u8) !File {
+    var es: std.ArrayList(Entry) = .empty;
+    var ms: std.ArrayList(bmarks.Bookmark) = .empty;
+    var i: usize = 0;
+    while (i < spec.len) {
+        const mark = spec[i] == '\'';
+        if (mark) i += 1;
+        const page = spec[i + 1] - '0';
+        if (mark) try ms.append(a, .{ .name = spec[i..][0..1], .page = page }) else try es.append(a, .{ .id = spec[i..][0..1], .page = page, .type = .note, .rect = @splat(0) });
+        i += 2;
+    }
+    return .{ .annotations = es.items, .bookmarks = ms.items };
+}
+
+fn testSpec(a: std.mem.Allocator, f: File) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (f.annotations) |e| try out.appendSlice(a, &.{ e.id[0], '0' + @as(u8, @intCast(e.page)) });
+    for (f.bookmarks) |m| try out.appendSlice(a, &.{ '\'', m.name[0], '0' + @as(u8, @intCast(m.page)) });
+    return out.items;
+}
+
+test "merge" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { base: []const u8, mine: []const u8, disk: []const u8, want: []const u8, incoming: []const u8 = "" }{
+        // Nothing happened elsewhere.
+        .{ .base = "a1", .mine = "a1b2", .disk = "a1", .want = "a1b2" },
+        // Both windows added something.
+        .{ .base = "", .mine = "a1'x1", .disk = "b2'y2", .want = "a1b2'x1'y2", .incoming = "b2" },
+        .{ .base = "'x1", .mine = "'x1'y2", .disk = "'x1'z3", .want = "'x1'y2'z3" },
+        // Deleted here, untouched there.
+        .{ .base = "a1b2'x1", .mine = "b2", .disk = "a1b2'x1", .want = "b2" },
+        // Deleted there, untouched here.
+        .{ .base = "a1b2'x1", .mine = "a1b2'x1", .disk = "b2", .want = "b2" },
+        // Edited there, untouched here.
+        .{ .base = "a1'x1", .mine = "a1'x1", .disk = "a5'x5", .want = "a5'x5", .incoming = "a5" },
+        // Edited here, untouched there.
+        .{ .base = "a1'x1", .mine = "a5'x5", .disk = "a1'x1", .want = "a5'x5" },
+        // Edited here and there: this window is the last writer.
+        .{ .base = "a1", .mine = "a5", .disk = "a6", .want = "a5" },
+        // Edited here, deleted there.
+        .{ .base = "a1", .mine = "a5", .disk = "", .want = "a5" },
+    };
+    for (cases) |x| {
+        errdefer std.debug.print("base {s} mine {s} disk {s}\n", .{ x.base, x.mine, x.disk });
+        const base = try testFile(a, x.base);
+        const m = try merge(a, .{ .mine = base, .disk = base }, try testFile(a, x.mine), try testFile(a, x.disk));
+        try t.expectEqualStrings(x.want, try testSpec(a, m.file));
+        try t.expectEqualStrings(x.incoming, try testSpec(a, .{ .annotations = m.incoming }));
+    }
+}
+
+test "merge tolerates an inexact round trip through poppler" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The file says page 1; poppler reads it back as page 2.
+    const mine = try testFile(a, "a2");
+    const disk = try testFile(a, "a1");
+    const m = try merge(a, .{ .mine = mine, .disk = disk }, mine, disk);
+    try t.expectEqual(@as(usize, 0), m.incoming.len);
+    // An entry that could not be shown here stays in the file.
+    const n = try merge(a, .{ .mine = .{}, .disk = disk }, .{}, disk);
+    try t.expectEqualStrings("a1", try testSpec(a, n.file));
+}
+
+test "entries without an id get a stable, distinct one" {
+    const text =
+        \\{"annotations":[{"page":1,"type":"note","rect":[0,0,2,2]},{"page":1,"type":"note","rect":[0,0,2,2]},{"id":"0123456789abcdef","page":1,"type":"note","rect":[0,0,2,2]}]}
+    ;
+    const p = try decode(t.allocator, text);
+    defer p.deinit();
+    const q = try decode(t.allocator, text);
+    defer q.deinit();
+    const x = p.value.annotations;
+    try t.expectEqual(@as(usize, id_len), x[0].id.len);
+    try t.expect(!std.mem.eql(u8, x[0].id, x[1].id));
+    for (x, q.value.annotations) |i, j| try t.expectEqualStrings(i.id, j.id);
+    try t.expectEqualStrings("0123456789abcdef", x[2].id);
+}
 
 test "digest" {
     try t.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &digest("abc"));

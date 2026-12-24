@@ -1204,6 +1204,8 @@ pub const Document = struct {
     }
 
     /// Writes the document with its annotations to `path` (atomically via a temp file).
+    /// An existing file keeps its permissions. A symlink at `path` is replaced:
+    /// resolve it first.
     pub fn save(self: *Document, path: [*:0]const u8, err_buf: []u8) !void {
         if (self.djvu != null) {
             _ = std.fmt.bufPrint(err_buf, "annotations cannot be written into a DjVu file; they stay in the zpdf store\x00", .{}) catch {};
@@ -1217,8 +1219,20 @@ pub const Document = struct {
         defer c.g_object_unref(dest);
         const uri = c.g_file_get_uri(tmp_file);
         defer c.g_free(uri);
+        const mode = fileMode(dest);
+        if (mode != null) {
+            // Poppler writes into an existing file, so the copy is private
+            // until it has the permissions of the file it replaces.
+            _ = std.c.unlink(tmp.ptr);
+            const fd = std.c.open(tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+            if (fd >= 0) _ = std.c.close(fd);
+        }
         var gerr: [*c]c.GError = null;
-        if (c.poppler_document_save(self.doc, uri, &gerr) == 0 or
+        const saved = c.poppler_document_save(self.doc, uri, &gerr) != 0;
+        if (saved) if (mode) |m| {
+            _ = std.c.chmod(tmp.ptr, m);
+        };
+        if (!saved or
             c.g_file_move(tmp_file, dest, c.G_FILE_COPY_OVERWRITE, null, null, null, &gerr) == 0)
         {
             const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
@@ -1229,3 +1243,10 @@ pub const Document = struct {
         }
     }
 };
+
+/// Permission bits of `f`, or null when it does not exist.
+fn fileMode(f: ?*c.GFile) ?std.c.mode_t {
+    const info = c.g_file_query_info(f, "unix::mode", c.G_FILE_QUERY_INFO_NONE, null, null) orelse return null;
+    defer c.g_object_unref(info);
+    return @intCast(c.g_file_info_get_attribute_uint32(info, "unix::mode") & 0o777);
+}

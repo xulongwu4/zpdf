@@ -183,6 +183,13 @@ const Buffer = struct {
     /// SHA-256 (hex) of the file when it was opened or last written: the
     /// store key. Null when the file could not be read.
     hash: ?[64]u8 = null,
+    /// Hash of the file as it was opened or last written, to notice when
+    /// another program changes it.
+    file_hash: ?[64]u8 = null,
+    /// `store.Base` as JSON: the stored set here and the store file, when
+    /// they were last in step.
+    base_mine: ?[]u8 = null,
+    base_disk: ?[]u8 = null,
     /// Annotations made in zpdf and kept in the store, not yet in the PDF.
     stored: std.ArrayList(Stored) = .empty,
     /// Kept in the store only: `:w` does not write them into the file.
@@ -195,7 +202,7 @@ const Buffer = struct {
     /// Height of a thumbnail box for this document's page shapes.
     thumb_box_h: f64 = 0,
 
-    const Stored = struct { page: usize, obj: *c.PopplerAnnot };
+    const Stored = struct { id: [store.id_len]u8, page: usize, obj: *c.PopplerAnnot };
 
     /// Whether changes to `obj` are saved to the store.
     fn isStored(self: *const Buffer, obj: *c.PopplerAnnot) bool {
@@ -219,6 +226,13 @@ const Buffer = struct {
     fn clearStored(self: *Buffer, gpa: std.mem.Allocator) void {
         for (self.stored.items) |o| c.g_object_unref(o.obj);
         self.stored.clearAndFree(gpa);
+    }
+
+    fn clearBase(self: *Buffer, gpa: std.mem.Allocator) void {
+        if (self.base_mine) |s| gpa.free(s);
+        if (self.base_disk) |s| gpa.free(s);
+        self.base_mine = null;
+        self.base_disk = null;
     }
 
     fn posPath(self: *Buffer, buf: []u8) ?[:0]u8 {
@@ -265,6 +279,7 @@ const Buffer = struct {
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         self.savePos();
         self.clearStored(gpa);
+        self.clearBase(gpa);
         bmarks.deinit(&self.bookmarks, gpa);
         for (self.thumbs) |e| if (e) |x| x.free();
         gpa.free(self.thumbs);
@@ -797,35 +812,35 @@ pub const Viewer = struct {
 
     /// Hashes the file and adds the annotations and bookmarks stored for that content.
     fn loadStore(v: *Viewer, b: *Buffer) void {
-        b.hash = hashFile(b.doc.path.ptr) orelse return;
-        var pbuf: [4096]u8 = undefined;
-        const path = storePath(b, &pbuf) orelse return;
-        var raw: [*c]u8 = null;
-        var len: usize = 0;
-        if (c.g_file_get_contents(path.ptr, &raw, &len, null) == 0) return;
-        defer c.g_free(raw);
-        const parsed = store.decode(v.gpa, raw[0..len]) catch |e| {
+        b.file_hash = hashFile(b.doc.path.ptr) orelse return;
+        b.hash = b.file_hash;
+        var arena = std.heap.ArenaAllocator.init(v.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const disk = readStore(b, a) catch |e| {
             // Keep the file: autosave must not overwrite what we could not read.
             b.hash = null;
-            return v.toast("Cannot read stored annotations ({s}): {s}", .{ @errorName(e), path });
-        };
-        defer parsed.deinit();
-        var skipped: usize = 0;
-        for (parsed.value.annotations) |e| {
-            const obj = b.doc.importAnnot(e) catch {
-                skipped += 1;
-                continue;
-            };
-            b.stored.append(v.gpa, .{ .page = e.page, .obj = obj }) catch {
-                c.g_object_unref(obj);
-                skipped += 1;
-            };
-        }
-        for (parsed.value.bookmarks) |m| {
-            if (m.name.len == 0 or m.page >= b.doc.pages.len or !std.math.isFinite(m.offset)) continue;
-            _ = bmarks.set(&b.bookmarks, v.gpa, m.name, m.page, m.offset) catch break;
-        }
+            return v.toast("Cannot read stored annotations: {s}", .{@errorName(e)});
+        } orelse return;
+        v.applyMerge(b, .{ .file = disk, .incoming = disk.annotations });
+        v.setBase(b, a, disk);
+        const skipped = disk.annotations.len - b.stored.items.len;
         if (skipped > 0) v.toast("Skipped {d} stored annotation{s} that did not fit this document", .{ skipped, if (skipped == 1) "" else "s" });
+    }
+
+    /// The store file's contents, or null when there is no file.
+    fn readStore(b: *const Buffer, a: std.mem.Allocator) !?store.File {
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(b, &pbuf) orelse return null;
+        var raw: [*c]u8 = null;
+        var len: usize = 0;
+        var gerr: [*c]c.GError = null;
+        if (c.g_file_get_contents(path.ptr, &raw, &len, &gerr) == 0) {
+            defer c.g_clear_error(&gerr);
+            return if (c.g_error_matches(gerr, c.g_file_error_quark(), c.G_FILE_ERROR_NOENT) != 0) null else error.ReadFailed;
+        }
+        defer c.g_free(raw);
+        return (try store.decode(a, raw[0..len])).value;
     }
 
     fn removeStore(b: *const Buffer) void {
@@ -836,30 +851,139 @@ pub const Viewer = struct {
         _ = c.g_file_delete(f, null, null);
     }
 
-    /// Writes `b`'s stored annotations and bookmarks, or removes the file
-    /// when there are none.
+    /// Keeps other zpdf processes from changing the store until `unlockStore`.
+    /// Null when locking does not work here; saving then goes on without it.
+    fn lockStore() ?c_int {
+        var buf: [4096]u8 = undefined;
+        const data = std.mem.span(c.g_get_user_data_dir());
+        const dir = store.dirPath(&buf, data) catch return null;
+        _ = c.g_mkdir_with_parents(dir.ptr, 0o700);
+        const path = store.filePath(&buf, data, "lock") catch return null;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        if (fd < 0) return null;
+        while (std.c.flock(fd, std.c.LOCK.EX) != 0) {
+            if (std.c.errno(-1) == .INTR) continue;
+            _ = std.c.close(fd);
+            return null;
+        }
+        return fd;
+    }
+
+    fn unlockStore(lock: ?c_int) void {
+        if (lock) |fd| _ = std.c.close(fd);
+    }
+
+    /// Saves `b`'s stored annotations and bookmarks.
     fn saveStore(v: *Viewer, b: *Buffer) void {
-        if (b.stored.items.len == 0 and b.bookmarks.items.len == 0) return removeStore(b);
-        var pbuf: [4096]u8 = undefined;
-        const path = storePath(b, &pbuf) orelse return;
+        if (b.hash == null) return;
+        const lock = lockStore();
+        defer unlockStore(lock);
+        _ = v.syncStore(b);
+    }
+
+    /// Merges `b` with what other windows stored since the last sync, and
+    /// writes the result, or removes the file when nothing is left. The caller
+    /// holds the lock. False when the file could not be read; it is then left
+    /// alone.
+    fn syncStore(v: *Viewer, b: *Buffer) bool {
         var arena = std.heap.ArenaAllocator.init(v.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        const merged = v.mergeStore(b, a) catch |e| {
+            v.toast("Cannot update the store: {s}", .{@errorName(e)});
+            return false;
+        };
+        if (merged.annotations.len == 0 and merged.bookmarks.len == 0) removeStore(b) else if (!v.writeStore(b, a, merged)) return true;
+        v.setBase(b, a, merged);
+        return true;
+    }
+
+    fn mergeStore(v: *Viewer, b: *Buffer, a: std.mem.Allocator) !store.File {
+        const mine = try exportStored(b, a);
+        // No file: nothing was stored yet, or a `:w` elsewhere retired it.
+        // The latter must not drop what this window shows.
+        const disk = try readStore(b, a) orelse return mine;
+        const base: store.Base = .{
+            .mine = if (b.base_mine) |s| (try store.decode(a, s)).value else .{},
+            .disk = if (b.base_disk) |s| (try store.decode(a, s)).value else .{},
+        };
+        const m = try store.merge(a, base, mine, disk);
+        v.applyMerge(b, m);
+        return m.file;
+    }
+
+    /// Makes `b` show the merged state.
+    fn applyMerge(v: *Viewer, b: *Buffer, m: store.Merged) void {
+        var changed = false;
+        var i = b.stored.items.len;
+        while (i > 0) {
+            i -= 1;
+            const o = b.stored.items[i];
+            if (hasId(m.file.annotations, &o.id) and !hasId(m.incoming, &o.id)) continue;
+            c.poppler_page_remove_annot(b.doc.pages[o.page], o.obj);
+            _ = b.stored.orderedRemove(i);
+            c.g_object_unref(o.obj);
+            v.pageStale(b, o.page);
+            changed = true;
+        }
+        for (m.incoming) |e| {
+            b.stored.ensureUnusedCapacity(v.gpa, 1) catch break;
+            const obj = b.doc.importAnnot(e) catch continue;
+            b.stored.appendAssumeCapacity(.{ .id = e.id[0..store.id_len].*, .page = e.page, .obj = obj });
+            v.pageStale(b, e.page);
+            changed = true;
+        }
+        bmarks.deinit(&b.bookmarks, v.gpa);
+        b.bookmarks = .empty;
+        for (m.file.bookmarks) |x| {
+            if (x.name.len == 0 or x.page >= b.doc.pages.len or !std.math.isFinite(x.offset)) continue;
+            _ = bmarks.set(&b.bookmarks, v.gpa, x.name, x.page, x.offset) catch break;
+        }
+        if (!changed) return;
+        if (v.mode == .annots) v.rebuildAnnotList();
+        v.scheduleRender();
+        v.queueDraw();
+    }
+
+    fn hasId(entries: []const store.Entry, id: []const u8) bool {
+        for (entries) |e| if (std.mem.eql(u8, e.id, id)) return true;
+        return false;
+    }
+
+    /// `b`'s stored annotations and bookmarks as a store file, owned by `a`.
+    fn exportStored(b: *Buffer, a: std.mem.Allocator) !store.File {
         var entries: std.ArrayList(store.Entry) = .empty;
-        for (b.stored.items) |o| {
-            const e = (b.doc.exportAnnot(a, o.page, o.obj) catch null) orelse continue;
-            entries.append(a, e) catch return v.toast("Out of memory", .{});
+        for (b.stored.items) |*o| {
+            var e = try b.doc.exportAnnot(a, o.page, o.obj) orelse continue;
+            e.id = try a.dupe(u8, &o.id);
+            try entries.append(a, e);
         }
-        const text = store.encode(a, .{ .path = b.doc.path, .annotations = entries.items, .bookmarks = b.bookmarks.items }) catch return v.toast("Out of memory", .{});
-        var dbuf: [4096]u8 = undefined;
-        const dir = store.dirPath(&dbuf, std.mem.span(c.g_get_user_data_dir())) catch return;
-        _ = c.g_mkdir_with_parents(dir.ptr, 0o700);
+        const marks = try a.dupe(bmarks.Bookmark, b.bookmarks.items);
+        for (marks) |*m| m.name = try a.dupe(u8, m.name);
+        return .{ .path = b.doc.path, .annotations = entries.items, .bookmarks = marks };
+    }
+
+    /// Records that `b` and the store file, which holds `disk`, are in step.
+    fn setBase(v: *Viewer, b: *Buffer, a: std.mem.Allocator, disk: store.File) void {
+        b.clearBase(v.gpa);
+        const mine = exportStored(b, a) catch return;
+        b.base_mine = store.encode(v.gpa, mine) catch return;
+        b.base_disk = store.encode(v.gpa, disk) catch return;
+    }
+
+    fn writeStore(v: *Viewer, b: *const Buffer, a: std.mem.Allocator, f: store.File) bool {
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(b, &pbuf) orelse return false;
+        const text = store.encode(a, f) catch {
+            v.toast("Out of memory", .{});
+            return false;
+        };
         var gerr: [*c]c.GError = null;
-        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), &gerr) == 0) {
-            const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
-            v.toast("Cannot write the store: {s}", .{msg});
-            if (gerr) |e| c.g_error_free(e);
-        }
+        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), &gerr) != 0) return true;
+        const msg: []const u8 = if (gerr) |e| std.mem.span(e.*.message) else "unknown error";
+        v.toast("Cannot write the store: {s}", .{msg});
+        if (gerr) |e| c.g_error_free(e);
+        return false;
     }
 
     /// Points `p` at `b` with a fresh view. False when out of memory.
@@ -2120,9 +2244,9 @@ pub const Viewer = struct {
             .unknown => v.toast("Unknown command: {s}", .{text}),
             .quit => |force| v.closePane(force, ":q again"),
             .quit_all => |force| v.quitAll(force),
-            .write => |p| _ = v.write(p),
+            .write => |w| _ = v.write(w.path, w.force),
             .export_notes => |e| v.exportNotes(e.path, e.force),
-            .write_quit => if (v.write("")) v.closePane(true, ""),
+            .write_quit => |force| if (v.write("", force)) v.closePane(true, ""),
             .open => |o| {
                 if (!v.allowDiscard(v.openLoses(), o.force, ":open! <path>")) return;
                 var buf: [4096]u8 = undefined;
@@ -2185,8 +2309,10 @@ pub const Viewer = struct {
         return false;
     }
 
-    /// Saves to `arg`, or to the open file when empty. Returns true on success.
-    fn write(v: *Viewer, arg: []const u8) bool {
+    /// Saves to `arg`, or to the open file when empty. Unless `force`, the open
+    /// file is not overwritten when another program changed it. Returns true
+    /// on success.
+    fn write(v: *Viewer, arg: []const u8, force: bool) bool {
         const l = v.doc() orelse {
             v.toast("No document", .{});
             return false;
@@ -2196,24 +2322,40 @@ pub const Viewer = struct {
             v.toast("Path too long", .{});
             return false;
         };
+        const b = l.buf;
+        // Write to the file behind a symlink; replacing the link itself would
+        // leave that file without the annotations.
+        var real_buf: [std.c.PATH_MAX]u8 = undefined;
+        var open_buf: [std.c.PATH_MAX]u8 = undefined;
+        const real = realPath(target, &real_buf);
+        const own = std.mem.eql(u8, real, realPath(b.doc.path, &open_buf));
+        if (own and !force and changedOnDisk(b)) {
+            v.toast("The file changed on disk \u{2014} :w! to overwrite it, :w <path> to save a copy", .{});
+            return false;
+        }
+        const lock = if (own) lockStore() else null;
+        defer unlockStore(lock);
+        // The store file is removed below, so take in what other windows added to it.
+        const synced = own and b.hash != null and v.syncStore(b);
         var err = std.mem.zeroes([512]u8);
-        l.buf.doc.save(target.ptr, &err) catch {
+        b.doc.save(real.ptr, &err) catch {
             v.toast("Cannot save: {s}", .{std.mem.sliceTo(&err, 0)});
             return false;
         };
-        if (std.mem.eql(u8, target, l.buf.doc.path)) {
+        if (own) {
             // The stored annotations are now part of the file, whose content
             // (and so its store key) changed: retire the old entry. Bookmarks
             // and the reading position are not in the file, so they move to
             // the new key.
-            const b = l.buf;
             b.dirty = false;
             b.clearStored(v.gpa);
-            removeStore(b);
+            b.clearBase(v.gpa);
+            if (synced) removeStore(b);
             b.removePos();
-            b.hash = hashFile(b.doc.path.ptr);
+            b.file_hash = hashFile(b.doc.path.ptr);
+            b.hash = b.file_hash;
             b.savePos();
-            if (b.bookmarks.items.len > 0) v.saveStore(b);
+            if (b.hash != null and b.bookmarks.items.len > 0) _ = v.syncStore(b);
         }
         v.toast("Saved {s}", .{std.fs.path.basename(target)});
         return true;
@@ -2417,7 +2559,9 @@ pub const Viewer = struct {
             'd' => {
                 bmarks.remove(&l.buf.bookmarks, v.gpa, sel);
                 v.saveStore(l.buf);
-                if (n == 1) v.mode = .normal else v.bmark_sel = @min(sel, n - 2);
+                // Saving can bring in or drop other windows' bookmarks.
+                const left = l.buf.bookmarks.items.len;
+                if (left == 0) v.mode = .normal else v.bmark_sel = @min(sel, left - 1);
                 return;
             },
             'q', 'B' => v.mode = .normal,
@@ -2966,10 +3110,18 @@ pub const Viewer = struct {
         v.bufChanged(l.buf, i, stored);
     }
 
-    /// Drops page `i`'s annotation list and re-renders it in every pane showing `buf`.
-    /// A change to a stored annotation is saved to the store at once; any
-    /// other change marks the PDF dirty.
+    /// Re-renders page `i` in every pane showing `buf`. A change to a stored
+    /// annotation is saved to the store at once; any other change marks the
+    /// PDF dirty.
     fn bufChanged(v: *Viewer, buf: *Buffer, i: usize, stored: bool) void {
+        v.pageStale(buf, i);
+        if (stored) v.saveStore(buf) else buf.dirty = true;
+        v.scheduleRender();
+        v.queueDraw();
+    }
+
+    /// Drops page `i`'s annotation list and marks its surfaces outdated.
+    fn pageStale(v: *Viewer, buf: *Buffer, i: usize) void {
         if (buf.annots[i]) |*list| {
             for (list.items) |a| a.deinit(v.gpa);
             list.deinit(v.gpa);
@@ -2980,9 +3132,6 @@ pub const Viewer = struct {
             if (ql.cache[i]) |*e| e.outdated = true;
             q.hover = null;
         };
-        if (stored) v.saveStore(buf) else buf.dirty = true;
-        v.scheduleRender();
-        v.queueDraw();
     }
 
     /// Palette color `count` (1-based); null for no count, which means the
@@ -3035,7 +3184,7 @@ pub const Viewer = struct {
             c.g_object_unref(obj);
             return false;
         }
-        b.stored.append(v.gpa, .{ .page = page, .obj = obj }) catch {
+        b.stored.append(v.gpa, .{ .id = newId(), .page = page, .obj = obj }) catch {
             c.g_object_unref(obj);
             return false;
         };
@@ -5593,6 +5742,26 @@ fn hashFile(path: [*:0]const u8) ?[64]u8 {
     const ptr = c.g_mapped_file_get_contents(mf);
     const data: []const u8 = if (len == 0 or ptr == null) "" else @as([*]const u8, @ptrCast(ptr))[0..len];
     return store.digest(data);
+}
+
+/// Whether the file no longer has the content `b` was opened with. A deleted
+/// file does not count: writing it again loses nothing.
+fn changedOnDisk(b: *const Buffer) bool {
+    if (c.g_file_test(b.doc.path.ptr, c.G_FILE_TEST_EXISTS) == 0) return false;
+    const now = hashFile(b.doc.path.ptr) orelse return true;
+    return !std.mem.eql(u8, &now, &(b.file_hash orelse return true));
+}
+
+/// `path` with symlinks resolved, or `path` itself when it does not exist.
+fn realPath(path: [:0]const u8, buf: *[std.c.PATH_MAX]u8) [:0]const u8 {
+    return std.mem.span(std.c.realpath(path.ptr, buf) orelse return path);
+}
+
+/// A random id for a new stored annotation.
+fn newId() [store.id_len]u8 {
+    var id: [store.id_len]u8 = undefined;
+    _ = std.fmt.bufPrint(&id, "{x:0>8}{x:0>8}", .{ c.g_random_int(), c.g_random_int() }) catch unreachable;
+    return id;
 }
 
 /// Expands a leading `~/` and adds the sentinel.
