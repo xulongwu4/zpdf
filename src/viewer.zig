@@ -189,6 +189,12 @@ const Buffer = struct {
     /// Hash of the file as it was opened or last written, to notice when
     /// another program changes it.
     file_hash: ?[64]u8 = null,
+    /// Reports writes to the file.
+    monitor: ?*c.GFileMonitor = null,
+    /// The file was written and has not been looked at since.
+    file_touched: bool = false,
+    /// The file has other content now, and reloading is left to the user.
+    outdated: bool = false,
     /// `store.Base` as JSON: the stored set here and the store file, when
     /// they were last in step.
     base_mine: ?[]u8 = null,
@@ -286,6 +292,10 @@ const Buffer = struct {
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
         self.savePos();
+        if (self.monitor) |m| {
+            _ = c.g_file_monitor_cancel(m);
+            c.g_object_unref(m);
+        }
         self.clearStored(gpa);
         self.clearBase(gpa);
         bmarks.deinit(&self.bookmarks, gpa);
@@ -516,6 +526,8 @@ pub const Viewer = struct {
     toast_buf: [256]u8 = undefined,
     toast_len: usize = 0,
     toast_timer: c_uint = 0,
+    /// Runs until the changed files are quiet and reloaded.
+    watch_timer: c_uint = 0,
 
     f_ui: ?*c.PangoFontDescription,
     f_bold: ?*c.PangoFontDescription,
@@ -737,6 +749,7 @@ pub const Viewer = struct {
     pub fn destroy(v: *Viewer) void {
         if (v.idle_id != 0) _ = c.g_source_remove(v.idle_id);
         if (v.pos_timer != 0) _ = c.g_source_remove(v.pos_timer);
+        if (v.watch_timer != 0) _ = c.g_source_remove(v.watch_timer);
         v.clearPreview();
         v.clearLinks();
         for (v.tabs.items) |t| {
@@ -825,9 +838,39 @@ pub const Viewer = struct {
         };
         @memset(thumb_cache, null);
         b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
+        v.watch(b);
         v.loadStore(b);
         b.loadPos(v.gpa);
         return b;
+    }
+
+    /// Follows changes to `b`'s file. Without a monitor, `R` still works.
+    fn watch(v: *Viewer, b: *Buffer) void {
+        var buf: [std.c.PATH_MAX]u8 = undefined;
+        const f = c.g_file_new_for_path(realPath(b.doc.path, &buf).ptr);
+        defer c.g_object_unref(f);
+        b.monitor = c.g_file_monitor_file(f, c.G_FILE_MONITOR_NONE, null, null) orelse return;
+        connect(b.monitor, "changed", &onFileChanged, v);
+    }
+
+    /// Whether a reload now would not interrupt anything.
+    fn isQuiet(v: *Viewer) bool {
+        return v.mode == .normal and v.preview == null and v.drag_pane == null and v.drag_grab == null;
+    }
+
+    /// Reloads `b` when its file has new content and nothing gets lost.
+    /// `b` may be gone afterwards.
+    fn checkFile(v: *Viewer, b: *Buffer) void {
+        b.file_touched = false;
+        // Wait for the next event when the writer is not done.
+        if (!isComplete(b)) return;
+        if (!changedOnDisk(b)) {
+            b.outdated = false;
+            return;
+        }
+        if (!b.unsaved() and !hasStoreFile(b)) return v.reloadBuffer(b);
+        if (!b.outdated) v.toast("{s} changed on disk \u{2014} R to reload", .{std.fs.path.basename(b.doc.path)});
+        b.outdated = true;
     }
 
     // ── sidecar store ───────────────────────────────────────────────────
@@ -869,6 +912,14 @@ pub const Viewer = struct {
         }
         defer c.g_free(raw);
         return (try store.decode(a, raw[0..len])).value;
+    }
+
+    /// Whether the store has something for `b`. It would stay behind on a
+    /// reload: another file content has another entry.
+    fn hasStoreFile(b: *const Buffer) bool {
+        var pbuf: [4096]u8 = undefined;
+        const path = storePath(b, &pbuf) orelse return false;
+        return c.g_file_test(path.ptr, c.G_FILE_TEST_EXISTS) != 0;
     }
 
     fn removeStore(b: *const Buffer) void {
@@ -1059,10 +1110,10 @@ pub const Viewer = struct {
         c.gtk_window_set_title(@ptrCast(v.window), title);
     }
 
-    /// Re-reads the focused document in every pane that shows it.
-    fn reload(v: *Viewer) void {
-        const l = v.doc() orelse return;
-        const old = l.buf;
+    /// Re-reads the document of `old` in every pane that shows it.
+    fn reloadBuffer(v: *Viewer, old: *Buffer) void {
+        // Before loading, so that an error replaces it.
+        v.toast("Reloaded", .{});
         const path = v.gpa.dupeSentinel(u8, old.doc.path, 0) catch return;
         defer v.gpa.free(path);
         const b = v.loadBuffer(path.ptr) orelse return;
@@ -1084,7 +1135,7 @@ pub const Viewer = struct {
         if (b.refs == 0) b.destroy(v.gpa);
         v.resetMode();
         v.updateTitle();
-        v.toast("Reloaded", .{});
+        v.queueDraw();
     }
 
     // ── tabs & panes ─────────────────────────────────────────────────────
@@ -2111,7 +2162,7 @@ pub const Viewer = struct {
             .draw => v.enterDraw(),
             .jump_back => v.jumpBack(),
             .jump_forward => v.jumpForward(),
-            .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) v.reload(),
+            .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) if (v.doc()) |l| v.reloadBuffer(l.buf),
             .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
             .recent => v.openRecent(),
             .quit => v.closePane(false, "q again"),
@@ -2315,7 +2366,7 @@ pub const Viewer = struct {
             .help => v.mode = .help,
             .outline => v.openOutline(),
             .fullscreen => v.toggleFullscreen(),
-            .reload => |force| if (v.allowDiscard(v.reloadLoses(), force, ":reload!")) v.reload(),
+            .reload => |force| if (v.allowDiscard(v.reloadLoses(), force, ":reload!")) if (v.doc()) |l| v.reloadBuffer(l.buf),
             .config => |line| v.applyConfig(line),
         }
     }
@@ -2379,6 +2430,7 @@ pub const Viewer = struct {
             // the new key.
             b.dirty = false;
             b.store_failed = false;
+            b.outdated = false;
             b.clearStored(v.gpa);
             b.clearBase(v.gpa);
             if (synced) removeStore(b);
@@ -5530,6 +5582,7 @@ pub const Viewer = struct {
                 c.cairo_set_line_width(cr, 1.2);
                 c.cairo_stroke(cr);
             }
+            if (ld.buf.outdated) _ = drawText(cr, "changed on disk", v.f_ui, pad + nw + 22, mid, theme.match, 1, @max(1, rx - pad - nw - 40));
         } else {
             _ = drawText(cr, "no document", v.f_ui, pad, mid, theme.muted, 1, null);
         }
@@ -5832,13 +5885,36 @@ fn oneLine(s: []const u8, buf: []u8) []const u8 {
 }
 
 /// Store key of the file at `path`: the hex SHA-256 of its bytes.
+/// Reads instead of mapping the file: another program may truncate it
+/// meanwhile, and touching a mapped page past the end is a crash.
 fn hashFile(path: [*:0]const u8) ?[64]u8 {
-    const mf = c.g_mapped_file_new(path, 0, null) orelse return null;
-    defer c.g_mapped_file_unref(mf);
-    const len = c.g_mapped_file_get_length(mf);
-    const ptr = c.g_mapped_file_get_contents(mf);
-    const data: []const u8 = if (len == 0 or ptr == null) "" else @as([*]const u8, @ptrCast(ptr))[0..len];
-    return store.digest(data);
+    const fd = std.c.open(path, .{ .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+    var buf: [256 * 1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return null;
+        }
+        if (n == 0) return std.fmt.bytesToHex(h.finalResult(), .lower);
+        h.update(buf[0..@intCast(n)]);
+    }
+}
+
+/// Whether `b`'s file has its end. LaTeX writes a PDF piece by piece, and
+/// poppler would open the first pieces as a shorter document.
+fn isComplete(b: *const Buffer) bool {
+    if (b.doc.djvu != null) return true;
+    const fd = std.c.open(b.doc.path.ptr, .{ .CLOEXEC = true });
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    var buf: [1024]u8 = undefined;
+    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    const n = std.c.pread(fd, &buf, buf.len, @max(0, end - buf.len));
+    return n > 0 and std.mem.indexOf(u8, buf[0..@intCast(n)], "%%EOF") != null;
 }
 
 /// Whether the file no longer has the content `b` was opened with. A deleted
@@ -6329,6 +6405,29 @@ fn onSavePos(data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
     v.pos_timer = 0;
     for (v.panes.items) |q| if (q.loaded) |l| l.buf.savePos();
+    return 0;
+}
+
+fn onFileChanged(m: *c.GFileMonitor, _: ?*c.GFile, _: ?*c.GFile, _: c.GFileMonitorEvent, data: c.gpointer) callconv(.c) void {
+    const v = from(data);
+    for (v.panes.items) |q| if (q.loaded) |l| if (l.buf.monitor == m) {
+        l.buf.file_touched = true;
+        // Every write starts the wait again.
+        if (v.watch_timer != 0) _ = c.g_source_remove(v.watch_timer);
+        v.watch_timer = c.g_timeout_add(500, &onFilesQuiet, v);
+        return;
+    };
+}
+
+fn onFilesQuiet(data: c.gpointer) callconv(.c) c.gboolean {
+    const v = from(data);
+    if (!v.isQuiet()) return 1;
+    v.watch_timer = 0;
+    // A reload replaces the buffer in all its panes, so look it up each time.
+    for (v.panes.items) |q| if (q.loaded) |l| {
+        if (l.buf.file_touched) v.checkFile(l.buf);
+    };
+    v.queueDraw();
     return 0;
 }
 

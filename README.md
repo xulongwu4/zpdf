@@ -154,6 +154,17 @@ The position is saved within 5 seconds of scrolling and when the document closes
 store, the file is named after the hash of the document's contents. `:w` keeps the position. If
 another program changes the document, it opens at the top. Zoom and horizontal scroll are not saved.
 
+## Files that change on disk
+
+When another program writes a new version of an open PDF, for example a LaTeX build, zpdf reloads it
+about half a second after the last write and keeps your position. An incomplete PDF is not loaded.
+While you type a command, select text, draw or have a list open, the reload waits until you are done.
+A reload clears the search and the jump list, like `R`.
+
+A document with stored annotations, bookmarks or unsaved changes is not reloaded by itself, because
+they belong to the old version (see [Saving](#saving)). The status bar shows "changed on disk"
+instead, and `R` loads the new version.
+
 ## Bookmarks
 
 A bookmark is a named position in a document: the page and how far the view is scrolled into it.
@@ -266,7 +277,8 @@ PDF until you run `:w`.
 - You can open the same PDF in several zpdf windows. Each save combines the changes from all of them;
   a window shows the others' changes the next time it saves something itself.
 - If the PDF's contents change (for example, another program saves it), its hash changes and the
-  stored annotations and bookmarks no longer load for it.
+  stored annotations and bookmarks no longer load for it. zpdf keeps showing the old version until
+  you press `R`.
 
 Annotations that were already in the PDF are not stored. Editing, moving or deleting them changes
 the PDF itself, so it needs `:w`. A filled dot after the file name (and in the tab) means there
