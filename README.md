@@ -464,3 +464,10 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/refs.zig` | references in the text and their places |
 | `src/theme.zig` | colors, fonts, CSS |
 | `src/c.h` | C headers translated with `addTranslateC` |
+
+## License
+
+Copyright (C) 2026 Longwu Ou
+
+zpdf is free software under the GNU General Public License, version 3 or (at your option) any later
+version. See [LICENSE](LICENSE). poppler and DjVuLibre, which it uses, are also under the GPL.
