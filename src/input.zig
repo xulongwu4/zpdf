@@ -409,12 +409,37 @@ pub fn parseCommand(line: []const u8) Command {
     return .unknown;
 }
 
+/// Adds pasted `text` to the input line in `line[0..len]` and returns the new
+/// length, or null when it does not fit. An input line has no line breaks, so
+/// they become spaces, and one at the end is dropped.
+pub fn paste(line: []u8, len: usize, text: []const u8) ?usize {
+    var n = len;
+    for (std.mem.trim(u8, text, "\r\n")) |byte| {
+        const control = std.ascii.isControl(byte);
+        if (control and n > len and line[n - 1] == ' ') continue;
+        if (n == line.len) return null;
+        line[n] = if (control) ' ' else byte;
+        n += 1;
+    }
+    return n;
+}
+
 const t = std.testing;
 
 fn feedStr(p: *Parser, s: []const u8) Result {
     var r: Result = .{ .action = .none };
     for (s) |c| r = p.feed(.ch(c));
     return r;
+}
+
+test "paste" {
+    var line: [12]u8 = undefined;
+    @memcpy(line[0..2], "a ");
+    const n = paste(&line, 2, "é b\r\n\tc\n").?;
+    try t.expectEqualStrings("a é b c", line[0..n]);
+    try t.expectEqual(@as(?usize, 12), paste(&line, 2, "1234567890"));
+    try t.expectEqual(@as(?usize, null), paste(&line, 2, "12345678901"));
+    try t.expectEqual(@as(?usize, 2), paste(&line, 2, "\n"));
 }
 
 test "simple keys" {

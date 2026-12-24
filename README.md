@@ -41,6 +41,7 @@ the application launcher.
 | `s` `a` `c` | fit width / fit page / fit column |
 | `/`, `n` `N` | search (smart case), next / previous match; a long document is searched from the current page on while you read |
 | `i` or `^r` | dark pages (recolor that keeps hues) |
+| `^v` | paste into the search, command, comment or password prompt; line breaks become spaces |
 | `F` | fullscreen |
 | `o`, `R` | open a file, reload |
 | `O` | recent files, last opened first (j/k to move, Enter to open, Esc to close); also works before any file is open |
@@ -151,8 +152,13 @@ last pane you scrolled counts.
 
 The position is saved within 5 seconds of scrolling and when the document closes, in
 `$XDG_STATE_HOME/zpdf/positions/` (usually `~/.local/state/zpdf/positions/`). Like the annotation
-store, the file is named after the hash of the document's contents. `:w` keeps the position. If
-another program changes the document, it opens at the top. Zoom and horizontal scroll are not saved.
+store, the file is named after the hash of the document's contents. `:w` keeps the position. Zoom and
+horizontal scroll are not saved.
+
+A second file, `path-….json`, is named after the hash of the document's path. When a program has
+written a new version of the document while zpdf was closed, the document opens at the same page and
+height on the page as the old version, or on the last page if it has become too short. zpdf does not
+compare the text, so an unrelated document with the same path opens there too.
 
 ## Sessions
 

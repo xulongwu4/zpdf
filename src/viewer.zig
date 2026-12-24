@@ -272,14 +272,29 @@ const Buffer = struct {
 
     fn loadPos(self: *Buffer, gpa: std.mem.Allocator) void {
         var pbuf: [4096]u8 = undefined;
-        const path = self.posPath(&pbuf) orelse return;
+        const pages = self.doc.pages.len;
+        if (self.posPath(&pbuf)) |path| if (readPos(gpa, path)) |p| if (p.page < pages) {
+            self.pos = p;
+            self.pos_saved = p;
+            // The file may have been moved here since the position was saved.
+            return self.writePathPos();
+        };
+        const path = self.pathPosPath(&pbuf) orelse return;
+        // `pos_saved` stays null, so this version gets its own file.
+        if (readPos(gpa, path)) |p| self.pos = p.within(pages);
+    }
+
+    fn readPos(gpa: std.mem.Allocator, path: [:0]const u8) ?L.Anchor {
         var raw: [*c]u8 = null;
         var len: c.gsize = 0;
-        if (c.g_file_get_contents(path.ptr, &raw, &len, null) == 0) return;
+        if (c.g_file_get_contents(path.ptr, &raw, &len, null) == 0) return null;
         defer c.g_free(raw);
-        const p = store.decodePosition(gpa, raw[0..len], self.doc.pages.len) orelse return;
-        self.pos = .{ .page = p.page, .offset_pt = p.offset };
-        self.pos_saved = self.pos;
+        const p = store.decodePosition(gpa, raw[0..len], std.math.maxInt(usize)) orelse return null;
+        return .{ .page = p.page, .offset_pt = p.offset };
+    }
+
+    fn pathPosPath(self: *Buffer, buf: []u8) ?[:0]u8 {
+        return store.pathPositionPath(buf, std.mem.span(c.g_get_user_state_dir()), self.doc.path) catch null;
     }
 
     fn removePos(self: *Buffer) void {
@@ -298,12 +313,23 @@ const Buffer = struct {
         var pbuf: [4096]u8 = undefined;
         const dir = store.positionDir(&pbuf, std.mem.span(c.g_get_user_state_dir())) catch return;
         _ = c.g_mkdir_with_parents(dir.ptr, 0o700);
+        self.writePathPos();
         const path = self.posPath(&pbuf) orelse return;
+        if (writePos(path, p)) self.pos_saved = p;
+    }
+
+    fn writePathPos(self: *Buffer) void {
+        const p = self.pos orelse return;
+        var pbuf: [4096]u8 = undefined;
+        _ = writePos(self.pathPosPath(&pbuf) orelse return, p);
+    }
+
+    fn writePos(path: [:0]const u8, p: L.Anchor) bool {
         var tbuf: [128]u8 = undefined;
-        const text = store.encodePosition(&tbuf, .{ .page = @intCast(p.page), .offset = p.offset_pt }) catch return;
-        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), null) == 0)
-            return std.log.warn("cannot save the reading position to {s}", .{path});
-        self.pos_saved = self.pos;
+        const text = store.encodePosition(&tbuf, .{ .page = @intCast(p.page), .offset = p.offset_pt }) catch return false;
+        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), null) != 0) return true;
+        std.log.warn("cannot save the reading position to {s}", .{path});
+        return false;
     }
 
     fn destroy(self: *Buffer, gpa: std.mem.Allocator) void {
@@ -457,6 +483,9 @@ pub const Viewer = struct {
     cfg: config.Config = .{},
     line: [2048]u8 = undefined,
     line_len: usize = 0,
+    /// Counts the uses of the input line, and the one that a paste is for.
+    line_id: u32 = 0,
+    paste_id: u32 = 0,
     /// Documents waiting for a password; the prompt is for the first one.
     locked: std.ArrayList(Locked) = .empty,
     /// The password just typed, while the document is opened with it.
@@ -2738,6 +2767,7 @@ pub const Viewer = struct {
         v.endCompletion();
         v.mode = m;
         v.line_len = 0;
+        v.line_id +%= 1;
     }
 
     fn lineKey(v: *Viewer, key: input.Key) void {
@@ -2777,6 +2807,9 @@ pub const Viewer = struct {
         } else if (key.ctrl) {
             if (key.char == 'u') {
                 v.line_len = 0;
+            } else if (key.char == 'v' or key.char == 'V') {
+                v.paste_id = v.line_id;
+                c.gdk_clipboard_read_text_async(c.gtk_widget_get_clipboard(v.area), null, &onPaste, v);
             } else if (v.mode == .note and v.isTextNote()) switch (key.char) {
                 'f' => v.text_style.font = (v.text_style.font + 1) % docmod.text_fonts.len,
                 'k' => {
@@ -2797,6 +2830,18 @@ pub const Viewer = struct {
             @memcpy(v.line[v.line_len..][0..len], buf[0..len]);
             v.line_len += len;
         }
+    }
+
+    fn pasteText(v: *Viewer, text_: []const u8) void {
+        switch (v.mode) {
+            .command, .search, .password, .note => {},
+            else => return,
+        }
+        // The clipboard answers later, maybe after another prompt has opened.
+        if (v.paste_id != v.line_id) return;
+        v.endCompletion();
+        v.line_len = input.paste(&v.line, v.line_len, text_) orelse return v.toast("The clipboard text is too long", .{});
+        v.queueDraw();
     }
 
     fn endCompletion(v: *Viewer) void {
@@ -5864,6 +5909,7 @@ pub const Viewer = struct {
         .{ "i  ^r", "dark pages" },
         .{ "F", "fullscreen" },
         .{ ":", "command line" },
+        .{ "^v", "paste into a prompt" },
         .{ "o  O", "open a file / a recent file" },
         .{ "R", "reload" },
         .{ "gt  gT", "next / previous tab" },
@@ -6698,6 +6744,13 @@ fn onTabPress(gesture: ?*anyopaque, _: c_int, x: f64, _: f64, data: c.gpointer) 
     const i = v.tabAt(x, @floatFromInt(c.gtk_widget_get_width(v.tab_area))) orelse return;
     _ = c.gtk_gesture_set_state(@ptrCast(gesture), c.GTK_EVENT_SEQUENCE_CLAIMED);
     v.selectTab(i);
+}
+
+fn onPaste(source: [*c]c.GObject, res: ?*c.GAsyncResult, data: c.gpointer) callconv(.c) void {
+    const v = from(data);
+    const text = c.gdk_clipboard_read_text_finish(@ptrCast(source), res, null) orelse return v.toast("No text to paste", .{});
+    defer c.g_free(text);
+    v.pasteText(std.mem.span(text));
 }
 
 fn onKey(_: ?*anyopaque, keyval: c.guint, _: c.guint, state: c.GdkModifierType, data: c.gpointer) callconv(.c) c.gboolean {

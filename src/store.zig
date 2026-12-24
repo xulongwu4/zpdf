@@ -86,6 +86,12 @@ pub fn positionPath(buf: []u8, state_dir: []const u8, hex: []const u8) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/zpdf/positions/{s}.json", .{ state_dir, hex }, 0);
 }
 
+/// `{state_dir}/zpdf/positions/path-{hex}.json`: the last position in any
+/// version of the document at `path`, for a version without its own.
+pub fn pathPositionPath(buf: []u8, state_dir: []const u8, path: []const u8) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/zpdf/positions/path-{s}.json", .{ state_dir, &digest(path) }, 0);
+}
+
 pub fn encodePosition(buf: []u8, p: Position) ![]u8 {
     return std.fmt.bufPrint(buf, "{{\"page\":{d},\"offset\":{d:.2}}}\n", .{ p.page, p.offset });
 }
