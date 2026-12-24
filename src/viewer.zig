@@ -17,6 +17,7 @@ const store = @import("store.zig");
 const notes = @import("notes.zig");
 const bmarks = @import("bookmarks.zig");
 const Jumps = @import("jumps.zig").Jumps;
+const search_mod = @import("search.zig");
 const thumbs = @import("thumbs.zig");
 const completion = @import("complete.zig");
 const Document = docmod.Document;
@@ -337,6 +338,10 @@ const Pane = struct {
     pending_anchor: ?L.Anchor = null,
     matches: std.ArrayList(docmod.Match) = .empty,
     match_idx: ?usize = null,
+    /// The search still going through the pages.
+    search: ?Search = null,
+    /// The search found `match_idx` after the user had moved on, so it is not shown yet.
+    match_unseen: bool = false,
     jumps: Jumps = .{},
     hover: ?AnnotRef = null,
     /// Canvas rectangle from the last tab layout.
@@ -353,6 +358,22 @@ const Pane = struct {
         p.sx = p.tx;
         p.sy = p.ty;
     }
+
+    fn clearSearch(p: *Pane) void {
+        p.matches.clearRetainingCapacity();
+        p.match_idx = null;
+        p.search = null;
+        p.match_unseen = false;
+    }
+};
+
+const Search = struct {
+    scan: search_mod.Scan,
+    query: [256:0]u8 = @splat(0),
+    case_sensitive: bool,
+    /// Scroll target when the search started.
+    tx: f64,
+    ty: f64,
 };
 
 const Split = struct { cols: bool, ratio: f64 = 0.5, a: *Node, b: *Node };
@@ -1014,8 +1035,7 @@ pub const Viewer = struct {
         p.tx = 0;
         p.ty = 0;
         p.jumps = .{};
-        p.matches.clearRetainingCapacity();
-        p.match_idx = null;
+        p.clearSearch();
         p.hover = null;
         p.pending_anchor = null;
         p.column = null;
@@ -2035,10 +2055,7 @@ pub const Viewer = struct {
         const nf: f64 = @floatFromInt(n);
         switch (r.action) {
             .none, .pending => {},
-            .cancel => {
-                v.p.matches.clearRetainingCapacity();
-                v.p.match_idx = null;
-            },
+            .cancel => v.p.clearSearch(),
             .scroll_down => v.scrollBy(0, v.cfg.settings.scroll_step * nf, true),
             .scroll_up => v.scrollBy(0, -v.cfg.settings.scroll_step * nf, true),
             .scroll_left => v.scrollBy(-v.cfg.settings.scroll_step * nf, 0, true),
@@ -2390,24 +2407,78 @@ pub const Viewer = struct {
         for (q) |ch| if (std.ascii.isUpper(ch)) {
             case_sensitive = true;
         };
-        v.p.matches.clearRetainingCapacity();
-        v.p.match_idx = null;
-        for (0..l.buf.doc.pages.len) |i| l.buf.doc.search(i, q.ptr, case_sensitive, &v.p.matches) catch break;
-        if (v.p.matches.items.len == 0) return v.toast("No matches for \u{201c}{s}\u{201d}", .{q});
-        var idx: usize = 0;
-        for (v.p.matches.items, 0..) |m, i| {
-            if (l.lay.offsets[m.page] + m.rect.y * l.lay.ppu >= v.p.ty) {
-                idx = i;
-                break;
-            }
+        v.p.clearSearch();
+        v.p.search = .{
+            .scan = .{ .from = l.lay.anchor(v.p.ty), .pages = l.buf.doc.pages.len },
+            .case_sensitive = case_sensitive,
+            .tx = v.p.tx,
+            .ty = v.p.ty,
+        };
+        @memcpy(v.p.search.?.query[0..q.len], q);
+        // Short documents are done before the next frame.
+        if (!v.searchPages(l, 100)) return;
+        if (v.p.match_idx) |i| v.toast("{d} of {d} matches", .{ i + 1, v.p.matches.items.len });
+    }
+
+    /// Continues the pane's search for up to `ms` and shows its first match.
+    /// Returns whether all pages are done.
+    fn searchPages(v: *Viewer, l: *Loaded, ms: i64) bool {
+        const p = v.p;
+        const s = if (p.search) |*x| x else return true;
+        const until = c.g_get_monotonic_time() + ms * 1000;
+        const shown = s.scan.percent();
+        while (s.scan.page()) |i| {
+            l.buf.doc.search(i, &s.query, s.case_sensitive, &p.matches) catch {};
+            s.scan.done += 1;
+            if (p.match_idx == null) if (s.scan.first(p.matches.items)) |k| {
+                p.match_idx = k;
+                p.match_unseen = !(v.isFocus() and v.mode == .normal and p.tx == s.tx and p.ty == s.ty);
+                if (!p.match_unseen) {
+                    v.pushJump();
+                    v.showMatch();
+                }
+            };
+            if (c.g_get_monotonic_time() > until) break;
         }
-        v.p.match_idx = idx;
-        v.pushJump();
-        v.showMatch();
-        v.toast("{d} of {d} matches", .{ idx + 1, v.p.matches.items.len });
+        if (s.scan.page() != null) {
+            if (s.scan.percent() != shown) v.queueDraw();
+            v.wakeIdle();
+            return false;
+        }
+        p.match_idx = s.scan.sort(p.matches.items, p.match_idx);
+        if (p.matches.items.len == 0 and v.isFocus()) v.toast("No matches for \u{201c}{s}\u{201d}", .{std.mem.sliceTo(&s.query, 0)});
+        p.search = null;
+        v.queueDraw();
+        return true;
+    }
+
+    /// Whether the search has got as far as the match `count` further on.
+    fn matchFound(v: *Viewer, forward: bool, count: u32) bool {
+        if (v.p.search == null) return true;
+        const cur = v.p.match_idx orelse return false;
+        return if (forward) cur + count < v.p.matches.items.len else count <= cur;
     }
 
     fn nextMatch(v: *Viewer, forward: bool, count: u32) void {
+        const l = v.doc() orelse return;
+        if (v.p.search != null and !v.p.match_unseen) {
+            const until = c.g_get_monotonic_time() + 300 * 1000;
+            const first = v.p.match_idx == null;
+            while (!v.matchFound(forward, count) and c.g_get_monotonic_time() < until) {
+                _ = v.searchPages(l, 10);
+                if (first and v.p.match_idx != null) break;
+            }
+            if (first and v.p.match_idx != null) {
+                if (!v.p.match_unseen) return;
+            } else if (first and v.p.search == null) {
+                return; // It said that there are no matches.
+            } else if (!v.matchFound(forward, count)) return v.toast("Still searching", .{});
+        }
+        if (v.p.match_unseen) {
+            v.p.match_unseen = false;
+            v.pushJump();
+            return v.showMatch();
+        }
         const total = v.p.matches.items.len;
         if (total == 0) {
             if (v.query_len > 0) return v.runSearch("");
@@ -2419,7 +2490,8 @@ pub const Viewer = struct {
         const wrapped = if (forward) next < cur else next > cur;
         v.p.match_idx = next;
         v.showMatch();
-        v.toast("{d} of {d}{s}", .{ next + 1, total, if (wrapped) "  \u{00b7}  wrapped" else "" });
+        // The numbers are not final before the search is done.
+        if (v.p.search == null) v.toast("{d} of {d}{s}", .{ next + 1, total, if (wrapped) "  \u{00b7}  wrapped" else "" });
     }
 
     fn showMatch(v: *Viewer) void {
@@ -5366,9 +5438,13 @@ pub const Viewer = struct {
             var pbuf: [48]u8 = undefined;
             const p = std.fmt.bufPrint(&pbuf, "{d} / {d}", .{ v.currentPage() + 1, ld.lay.sizes.len }) catch "";
             rx -= drawRight(cr, p, v.f_mono, rx, mid, theme.fg) + 18;
-            if (v.p.matches.items.len > 0) {
+            const total = v.p.matches.items.len;
+            if (total > 0 or v.p.search != null) {
                 var mbuf: [48]u8 = undefined;
-                const s = std.fmt.bufPrint(&mbuf, "{d} / {d}", .{ (v.p.match_idx orelse 0) + 1, v.p.matches.items.len }) catch "";
+                const s = (if (v.p.search) |f|
+                    std.fmt.bufPrint(&mbuf, "{d} found  {d}%", .{ total, f.scan.percent() })
+                else
+                    std.fmt.bufPrint(&mbuf, "{d} / {d}", .{ (v.p.match_idx orelse 0) + 1, total })) catch "";
                 rx -= drawRight(cr, s, v.f_mono, rx, mid, theme.match) + 7;
                 // Magnifier icon, drawn so it sits on the text's center line.
                 c.cairo_new_path(cr);
@@ -6234,6 +6310,12 @@ fn onIdle(data: c.gpointer) callconv(.c) c.gboolean {
     }
     v.p = saved;
     if (v.renderThumb()) return 1;
+    for (v.panes.items) |q| {
+        const l = if (q.loaded) |*x| x else continue;
+        v.p = q;
+        if (!v.searchPages(l, 10)) return 1;
+    }
+    v.p = saved;
     for (v.panes.items) |q| {
         const l = if (q.loaded) |*x| x else continue;
         if (l.buf.places_wanted and !v.readPlaces(l, 10)) return 1;

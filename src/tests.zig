@@ -12,6 +12,7 @@ test {
     _ = @import("store.zig");
     _ = @import("bookmarks.zig");
     _ = @import("jumps.zig");
+    _ = @import("search.zig");
     _ = @import("notes.zig");
     _ = @import("thumbs.zig");
     _ = @import("pdfgen.zig");

@@ -11,6 +11,7 @@ const store = @import("store.zig");
 const inkgeo = @import("ink.zig");
 const djvu = @import("djvu.zig");
 const pdfgen = @import("pdfgen.zig");
+const search_mod = @import("search.zig");
 
 const default_settings: config.Settings = .{};
 /// User settings (colors, author, free-text fonts); the viewer points this
@@ -37,7 +38,7 @@ pub const Target = union(enum) {
 };
 
 /// Rect in points, origin at the top-left of the page.
-pub const Match = struct { page: usize, rect: layout.Rect };
+pub const Match = search_mod.Match;
 
 pub const Link = struct { page: usize, rect: layout.Rect, target: Target };
 
@@ -585,7 +586,10 @@ pub const Document = struct {
         }
         var flags: c.PopplerFindFlags = c.POPPLER_FIND_DEFAULT;
         if (case_sensitive) flags |= c.POPPLER_FIND_CASE_SENSITIVE;
-        const list = c.poppler_page_find_text_with_options(self.pages[i], query, flags);
+        // A page object keeps its text, which adds up in a long document.
+        const page = c.poppler_document_get_page(self.doc, @intCast(i)) orelse return error.NoSuchPage;
+        defer c.g_object_unref(page);
+        const list = c.poppler_page_find_text_with_options(page, query, flags);
         defer c.g_list_free_full(list, @ptrCast(&c.poppler_rectangle_free));
         var it = list;
         while (it != null) : (it = it.*.next) {

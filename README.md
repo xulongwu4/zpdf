@@ -39,7 +39,7 @@ the application launcher.
 | `p` | preview a link by its hint label; `j` / `k` scroll, Enter follows, Esc dismisses |
 | `+` `-` `z` | zoom in / out / 100% |
 | `s` `a` `c` | fit width / fit page / fit column |
-| `/`, `n` `N` | search (smart case), next / previous match |
+| `/`, `n` `N` | search (smart case), next / previous match; a long document is searched from the current page on while you read |
 | `i` or `^r` | dark pages (recolor that keeps hues) |
 | `F` | fullscreen |
 | `o`, `R` | open a file, reload |
@@ -408,6 +408,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/bookmarks.zig` | bookmark list: set, find, remove, sorted by position |
 | `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |
+| `src/search.zig` | order in which a search goes through the pages |
 | `src/refs.zig` | references in the text and their places |
 | `src/theme.zig` | colors, fonts, CSS |
 | `src/c.h` | C headers translated with `addTranslateC` |
