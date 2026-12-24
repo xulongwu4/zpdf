@@ -154,6 +154,19 @@ The position is saved within 5 seconds of scrolling and when the document closes
 store, the file is named after the hash of the document's contents. `:w` keeps the position. If
 another program changes the document, it opens at the top. Zoom and horizontal scroll are not saved.
 
+## Sessions
+
+When a window with two or more panes that show a document closes, zpdf saves its tabs and panes.
+`:restore` opens them again, each at its page and zoom, after the tabs that are already open.
+Horizontal scroll is not saved.
+
+There is one session, in `$XDG_STATE_HOME/zpdf/session.json`: the last such window to close replaces
+it. A window with a single document leaves it alone. The session is not saved when zpdf is killed,
+for example when the desktop ends before its window is closed.
+
+A document that has moved or was deleted is left out. A protected one opens in its own tab once you
+enter the password.
+
 ## Password-protected PDFs
 
 zpdf asks for the password in the status bar. Press Enter to open the document or Esc to cancel. If
@@ -410,6 +423,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:dark`, `:toc`, `:fs`, `:annots`, `:figures`, `:bmarks`, `:help` | toggles and panels |
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
+| `:restore` | reopen the tabs and panes of the last session (see [Sessions](#sessions)) |
 | `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane); add `!` to overwrite a file that changed on disk |
 | `:export [path]` | write highlighted text and comments to a Markdown file |
 | `:q`, `:q!` | close the pane; quits after the last one |
@@ -445,6 +459,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/recolor.zig` | dark-mode recolor: the GPU color matrices and the same math on the CPU |
 | `src/hints.zig` | link hint labels |
 | `src/search.zig` | order in which a search goes through the pages |
+| `src/session.zig` | tabs and panes of a window: JSON format, file path |
 | `src/carry.zig` | finds the text of annotations and bookmarks in a new version of the document |
 | `src/refs.zig` | references in the text and their places |
 | `src/theme.zig` | colors, fonts, CSS |

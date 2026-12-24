@@ -323,6 +323,7 @@ pub const Command = union(enum) {
     outline,
     fullscreen,
     reload: bool,
+    restore,
     annots,
     figures,
     /// The bookmark's name.
@@ -397,6 +398,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "toc", "outline", "index" })) return .outline;
     if (eq(name, &.{ "fs", "fullscreen" })) return .fullscreen;
     if (eq(name, &.{ "reload", "r" })) return .{ .reload = force };
+    if (eq(name, &.{"restore"})) return .restore;
     if (eq(name, &.{ "annots", "annotations", "notes" })) return .annots;
     if (eq(name, &.{ "figures", "figs", "lof" })) return .figures;
     if (eq(name, &.{"bmark"})) return .{ .bmark = arg };

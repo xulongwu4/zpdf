@@ -19,6 +19,7 @@ const carry = @import("carry.zig");
 const bmarks = @import("bookmarks.zig");
 const Jumps = @import("jumps.zig").Jumps;
 const search_mod = @import("search.zig");
+const session = @import("session.zig");
 const renderer = @import("renderer.zig");
 const thumbs = @import("thumbs.zig");
 const completion = @import("complete.zig");
@@ -70,10 +71,10 @@ fn overlaps(a: L.Rect, b: L.Rect) bool {
     return a.x < b.x + b.w and b.x < a.x + a.w and a.y + 0.3 * a.h < b.y + b.h and b.y < a.y + 0.7 * a.h;
 }
 
-const ZoomMode = enum { fit_width, fit_page, fit_column, custom };
+const ZoomMode = session.Zoom;
 
 /// A part of a page that column zoom shows, from columns.stops.
-const Stop = struct { page: usize, idx: usize, rect: L.Rect };
+const Stop = session.Column;
 
 /// A rendered page, in its own colors and without highlights: dark mode
 /// and highlights are applied when it is drawn. `tex` wraps the same pixels
@@ -775,6 +776,7 @@ pub const Viewer = struct {
         if (v.idle_id != 0) _ = c.g_source_remove(v.idle_id);
         if (v.pos_timer != 0) _ = c.g_source_remove(v.pos_timer);
         if (v.watch_timer != 0) _ = c.g_source_remove(v.watch_timer);
+        v.saveSession();
         v.clearPreview();
         v.clearLinks();
         for (v.tabs.items) |t| {
@@ -1722,6 +1724,152 @@ pub const Viewer = struct {
         if (len == 1) return;
         const k = n % len;
         v.selectTab(if (forward) (v.tab_idx + k) % len else (v.tab_idx + len - k) % len);
+    }
+
+    /// Saves the window's tabs and panes for `:restore`. A window with one
+    /// document leaves the last session alone, so that opening a single file
+    /// does not cost a set of tabs.
+    fn saveSession(v: *Viewer) void {
+        var arena: std.heap.ArenaAllocator = .init(v.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var s: session.Session = .{};
+        var tabs: std.ArrayList(session.Node) = .empty;
+        var panes: usize = 0;
+        for (v.tabs.items, 0..) |t, i| {
+            const n = (saveNode(a, t.root, t.focus) catch return) orelse continue;
+            if (i <= v.tab_idx) s.tab = tabs.items.len;
+            tabs.append(a, n) catch return;
+            panes += session.countPanes(n);
+        }
+        if (panes < 2) return;
+        s.tabs = tabs.items;
+        const text = session.encode(a, s) catch return;
+        var pbuf: [4096]u8 = undefined;
+        const path = session.filePath(&pbuf, std.mem.span(c.g_get_user_state_dir())) catch return;
+        const dir = c.g_path_get_dirname(path.ptr);
+        defer c.g_free(dir);
+        _ = c.g_mkdir_with_parents(dir, 0o700);
+        if (c.g_file_set_contents(path.ptr, text.ptr, @intCast(text.len), null) == 0)
+            std.log.warn("cannot save the session to {s}", .{path});
+    }
+
+    /// Null when no pane under `n` shows a document.
+    fn saveNode(a: std.mem.Allocator, n: *Node, focus: *Pane) !?session.Node {
+        switch (n.kind) {
+            .leaf => |p| {
+                const l = if (p.loaded) |*x| x else return null;
+                // A pane that was never shown has no layout to read a position from.
+                const at: L.Anchor = if (l.lay.total_h > 0) l.lay.anchor(p.ty) else p.pending_anchor orelse .{ .page = 0, .offset_pt = 0 };
+                return .{ .pane = .{
+                    .path = l.buf.doc.path,
+                    .page = at.page,
+                    .offset = at.offset_pt,
+                    .zoom = p.zoom_mode,
+                    .pct = p.zoom_pct,
+                    .column = p.column,
+                    .column_w = p.column_w,
+                    .focus = p == focus,
+                } };
+            },
+            .split => |sp| {
+                const x = try saveNode(a, sp.a, focus) orelse return saveNode(a, sp.b, focus);
+                const y = try saveNode(a, sp.b, focus) orelse return x;
+                const s = try a.create(session.Split);
+                s.* = .{ .cols = sp.cols, .ratio = sp.ratio, .a = x, .b = y };
+                return .{ .split = s };
+            },
+        }
+    }
+
+    /// Opens the tabs of the last session after the ones that are open.
+    fn restoreSession(v: *Viewer) void {
+        var pbuf: [4096]u8 = undefined;
+        const path = session.filePath(&pbuf, std.mem.span(c.g_get_user_state_dir())) catch return;
+        var raw: [*c]u8 = null;
+        var len: c.gsize = 0;
+        if (c.g_file_get_contents(path.ptr, &raw, &len, null) == 0) return v.toast("No session to restore", .{});
+        defer c.g_free(raw);
+        const parsed = session.decode(v.gpa, raw[0..len]) catch return v.toast("Cannot read the session file", .{});
+        defer parsed.deinit();
+        const s = parsed.value;
+
+        const locked = v.locked.items.len;
+        const first = v.tabs.items.len;
+        var select: usize = first;
+        var failed: usize = 0;
+        for (s.tabs, 0..) |n, i| {
+            const t = v.gpa.create(Tab) catch return v.toast("Out of memory", .{});
+            var focus: ?*Pane = null;
+            const root = v.restoreNode(n, t, &focus, &failed) orelse {
+                v.gpa.destroy(t);
+                continue;
+            };
+            t.* = .{ .root = root, .focus = focus orelse firstLeaf(root) };
+            v.tabs.append(v.gpa, t) catch {
+                v.freeTree(root, null);
+                v.gpa.destroy(t);
+                return v.toast("Out of memory", .{});
+            };
+            if (i <= s.tab) select = v.tabs.items.len - 1;
+        }
+        if (v.tabs.items.len > first) {
+            // The empty tab that zpdf starts with has served its purpose.
+            const old = v.tab();
+            if (old.root.kind == .leaf and old.focus.loaded == null) {
+                v.freeTree(old.root, null);
+                v.gpa.destroy(old);
+                _ = v.tabs.orderedRemove(v.tab_idx);
+                select -= 1;
+                v.tab_idx = select;
+                v.p = v.tab().focus;
+            }
+            v.selectTab(select);
+        }
+        if (failed > 0) v.toast("Could not open {d} of the session's documents", .{failed}) else if (v.locked.items.len == locked) v.toast("Session restored", .{});
+    }
+
+    /// Null when no document under `n` could be opened. A document that needs a
+    /// password gets its own tab later.
+    fn restoreNode(v: *Viewer, n: session.Node, t: *Tab, focus: *?*Pane, failed: *usize) ?*Node {
+        switch (n) {
+            .pane => |s| {
+                for (v.locked.items) |x| if (std.mem.eql(u8, x.path, s.path)) return null;
+                const path = v.gpa.dupeSentinel(u8, s.path, 0) catch return null;
+                defer v.gpa.free(path);
+                const p = v.newPane(null) orelse return null;
+                p.tab = t;
+                const locked = v.locked.items.len;
+                if (!v.openInto(p, path.ptr, .tab)) {
+                    if (v.locked.items.len == locked) failed.* += 1;
+                    v.dropPane(p);
+                    return null;
+                }
+                const pages = p.loaded.?.buf.doc.pages.len;
+                p.pending_anchor = (L.Anchor{ .page = s.page, .offset_pt = s.offset }).within(pages);
+                p.zoom_mode = s.zoom;
+                p.zoom_pct = std.math.clamp(s.pct, zoom_min, zoom_max);
+                if (s.column) |col| if (col.page < pages and s.column_w > 0) {
+                    p.column = col;
+                    p.column_w = s.column_w;
+                };
+                if (s.focus) focus.* = p;
+                return p.node;
+            },
+            .split => |sp| {
+                const x = v.restoreNode(sp.a, t, focus, failed) orelse return v.restoreNode(sp.b, t, focus, failed);
+                const y = v.restoreNode(sp.b, t, focus, failed) orelse return x;
+                const node = v.gpa.create(Node) catch {
+                    focus.* = null;
+                    v.freeTree(y, null);
+                    return x;
+                };
+                node.* = .{ .kind = .{ .split = .{ .cols = sp.cols, .ratio = std.math.clamp(sp.ratio, 0.1, 0.9), .a = x, .b = y } } };
+                x.parent = node;
+                y.parent = node;
+                return node;
+            },
+        }
     }
 
     /// Tab `n` (1-based, clamped), or the next tab when null.
@@ -2760,6 +2908,7 @@ pub const Viewer = struct {
             .outline => v.openOutline(),
             .fullscreen => v.toggleFullscreen(),
             .reload => |force| if (v.allowDiscard(v.reloadLoses(), force, ":reload!")) if (v.doc()) |l| v.reloadBuffer(l.buf),
+            .restore => v.restoreSession(),
             .config => |line| v.applyConfig(line),
         }
     }
@@ -5373,6 +5522,12 @@ pub const Viewer = struct {
         const segs = [_]Seg{ .{ .text = "Press " }, .{ .text = "o", .cap = true }, .{ .text = " to open a document     " }, .{ .text = "O", .cap = true }, .{ .text = " for recent files     " }, .{ .text = "?", .cap = true }, .{ .text = " for shortcuts" } };
         const total = v.drawSegs(cr, &segs, 0, 0, false);
         _ = v.drawSegs(cr, &segs, cx - total / 2, cy + 28, true);
+
+        var pbuf: [4096]u8 = undefined;
+        const path = session.filePath(&pbuf, std.mem.span(c.g_get_user_state_dir())) catch return;
+        if (c.g_file_test(path.ptr, c.G_FILE_TEST_EXISTS) == 0) return;
+        const last = [_]Seg{ .{ .text = ":restore", .cap = true }, .{ .text = " to reopen the last session" } };
+        _ = v.drawSegs(cr, &last, cx - v.drawSegs(cr, &last, 0, 0, false) / 2, cy + 62, true);
     }
 
     const Seg = struct { text: []const u8, cap: bool = false };
