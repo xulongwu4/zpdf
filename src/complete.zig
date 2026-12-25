@@ -7,10 +7,10 @@ const config = @import("config.zig");
 
 /// Canonical command names; aliases still run when typed.
 pub const commands = [_][]const u8{
-    "annots",     "bdelete",     "bjump",   "bmark",  "bmarks", "close",    "edit",     "export",  "figures", "fit",
-    "fullscreen", "help",        "map",     "only",   "open",   "outline",  "page",     "print",   "qall",    "quit",
-    "recolor",    "reload",      "restore", "set",    "split",  "tabclose", "tabfirst", "tablast", "tabnew",  "tabnext",
-    "tabonly",    "tabprevious", "unmap",   "vsplit", "wq",     "write",    "zoom",
+    "annots",     "bdelete", "bjump",       "bmark",     "bmarks", "close",   "edit",     "export",   "figures", "fit",
+    "fullscreen", "help",    "map",         "only",      "open",   "outline", "page",     "print",    "qall",    "quit",
+    "recolor",    "reload",  "restore",     "rotate",    "set",    "split",   "tabclose", "tabfirst", "tablast", "tabnew",
+    "tabnext",    "tabonly", "tabprevious", "two-pages", "unmap",  "vsplit",  "wq",       "write",    "zoom",
 };
 
 /// Commands whose argument is a file name.

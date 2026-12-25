@@ -225,7 +225,8 @@ const Buffer = struct {
     /// Page thumbnails, shared by the grid and the strip.
     thumbs: []?Cached = &.{},
     /// Height of a thumbnail box for this document's page shapes.
-    thumb_box_h: f64 = 0,
+    /// For upright pages and for those turned to the side.
+    thumb_box_h: [2]f64 = .{ 0, 0 },
 
     const Stored = struct { id: [store.id_len]u8, page: usize, obj: *c.PopplerAnnot };
 
@@ -390,6 +391,9 @@ const Pane = struct {
     loaded: ?Loaded = null,
     zoom_mode: ZoomMode = .fit_width,
     zoom_pct: f64 = 100,
+    /// Quarter turns clockwise.
+    rot: u2 = 0,
+    spread: L.Spread = .single,
     /// Where column zoom is, and the width in points that it fits.
     column: ?Stop = null,
     column_w: f64 = 0,
@@ -453,7 +457,7 @@ const Tab = struct { root: *Node, focus: *Pane };
 
 const tab_h: f64 = 34;
 
-const ThumbWant = struct { buf: ?*Buffer = null, lo: usize = 0, hi: usize = 0 };
+const ThumbWant = struct { buf: ?*Buffer = null, turned: bool = false, lo: usize = 0, hi: usize = 0 };
 /// Space between split panes, in pixels.
 const pane_gap: f64 = 8;
 
@@ -914,7 +918,7 @@ pub const Viewer = struct {
             return null;
         };
         @memset(thumb_cache, null);
-        b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = thumbs.boxHeight(opened.sizes) };
+        b.* = .{ .doc = opened, .texts = texts, .annots = annots, .thumbs = thumb_cache, .thumb_box_h = .{ thumbs.boxHeight(opened.sizes, false), thumbs.boxHeight(opened.sizes, true) } };
         // A file replaced meanwhile may not be the version that was opened.
         if (std.meta.eql(file, renderer.FileId.of(path))) v.renewCopy(b);
         v.watch(b);
@@ -1455,6 +1459,7 @@ pub const Viewer = struct {
         p.hover = null;
         p.pending_anchor = null;
         p.column = null;
+        p.rot = 0;
         p.layout_dirty = true;
         return true;
     }
@@ -1491,7 +1496,9 @@ pub const Viewer = struct {
             // A pane that was never shown has no layout to read a position from.
             const anchor = if (ql.lay.total_h > 0) ql.lay.anchor(q.sy) else q.pending_anchor;
             const column = q.column;
+            const rot = q.rot;
             if (v.attach(q, b)) {
+                q.rot = rot;
                 q.pending_anchor = if (anchor) |a| a.within(n) else null;
                 if (column) |s| if (s.page < n) {
                     q.column = s;
@@ -1531,6 +1538,7 @@ pub const Viewer = struct {
         if (like) |o| {
             p.zoom_mode = o.zoom_mode;
             p.zoom_pct = o.zoom_pct;
+            p.spread = o.spread;
             p.column_w = o.column_w;
             p.tab = o.tab;
         } else switch (v.cfg.settings.zoom) {
@@ -1624,6 +1632,7 @@ pub const Viewer = struct {
         } else if (old.loaded) |*l| {
             if (v.attach(p, l.buf)) {
                 p.pending_anchor = l.lay.anchor(old.sy);
+                p.rot = old.rot;
                 p.column = old.column;
             }
         }
@@ -1810,6 +1819,8 @@ pub const Viewer = struct {
                     .offset = at.offset_pt,
                     .zoom = p.zoom_mode,
                     .pct = p.zoom_pct,
+                    .rot = p.rot,
+                    .spread = p.spread,
                     .column = p.column,
                     .column_w = p.column_w,
                     .focus = p == focus,
@@ -1892,6 +1903,8 @@ pub const Viewer = struct {
                 p.pending_anchor = (L.Anchor{ .page = s.page, .offset_pt = s.offset }).within(pages);
                 p.zoom_mode = s.zoom;
                 p.zoom_pct = std.math.clamp(s.pct, zoom_min, zoom_max);
+                p.rot = s.rot;
+                p.spread = s.spread;
                 if (s.column) |col| if (col.page < pages and s.column_w > 0) {
                     p.column = col;
                     p.column_w = s.column_w;
@@ -2135,8 +2148,8 @@ pub const Viewer = struct {
 
     fn targetPpu(v: *Viewer, l: *Loaded) f64 {
         return switch (v.p.zoom_mode) {
-            .fit_width => L.fitWidth(l.lay.maxSize().w, v.p.vw),
-            .fit_page => L.fitPage(l.lay.maxSize(), v.p.vw, v.p.vh),
+            .fit_width => L.fitWidth(l.lay.maxSize().w, v.p.vw - l.lay.spineW()),
+            .fit_page => L.fitPage(l.lay.maxSize(), v.p.vw - l.lay.spineW(), v.p.vh),
             .fit_column => @min(L.fitWidth(v.p.column_w, v.p.vw), zoom_max / 100 * L.ppu_100),
             .custom => v.p.zoom_pct / 100 * L.ppu_100,
         };
@@ -2156,6 +2169,8 @@ pub const Viewer = struct {
             anchor = l.lay.anchor(v.p.sy + v.p.vh / 2);
             fx = (v.p.sx + v.p.vw / 2) / l.lay.docWidth();
         }
+        l.lay.rot = v.p.rot;
+        l.lay.spread = v.p.spread;
         l.lay.update(v.targetPpu(l), v.p.vw);
         v.p.zoom_pct = l.lay.ppu / L.ppu_100 * 100;
         if (anchor) |a| {
@@ -2175,6 +2190,64 @@ pub const Viewer = struct {
         v.p.ty = v.p.sy;
     }
 
+    /// Turns the pages or puts them side by side, and keeps the page in the
+    /// middle of the view there, or the part of it if it is larger than the view.
+    fn setView(v: *Viewer, rot: u2, spread: L.Spread) void {
+        const l = v.doc() orelse return;
+        const p = v.p;
+        const lay = &l.lay;
+        if (lay.total_h <= 0) return;
+        const at_top = p.ty <= 0.5;
+        var cy = p.ty + p.vh / 2;
+        var cx = p.tx + p.vw / 2;
+        var i = lay.pageAtPoint(cx, cy);
+        if (lay.docWidth() <= p.vw) {
+            // The whole row is in view: take the middle of its first page.
+            i = lay.rowFirst(i);
+            const r = lay.pageRect(i);
+            cx = r.x + r.w / 2;
+        }
+        const page = lay.pageRect(i);
+        if (page.h <= p.vh) cy = page.y + page.h / 2;
+        const from_top = cy - p.ty;
+        const at = lay.toPage(i, cx, cy);
+        const s = lay.sizes[i];
+        const mid: L.Rect = .{ .x = std.math.clamp(at[0], 0, s.w), .y = std.math.clamp(at[1], 0, s.h), .w = 0, .h = 0 };
+        p.rot = rot;
+        p.spread = spread;
+        p.hover = null;
+        if (p.zoom_mode == .fit_column) {
+            lay.rot = rot;
+            const stop = v.stopNear(l, i, mid.x, mid.y);
+            p.column = stop;
+            p.column_w = stopW(l, stop);
+        }
+        v.relayout();
+        const r = lay.toView(i, mid);
+        v.scrollTo(if (p.zoom_mode == .fit_column) p.tx else r.x - p.vw / 2, if (at_top) 0 else r.y - from_top, false);
+    }
+
+    fn rotate(v: *Viewer, turns: u32) void {
+        if (v.doc() == null) return v.toast("No document", .{});
+        v.setView(v.p.rot +% @as(u2, @intCast(turns % 4)), v.p.spread);
+        v.toast("Rotated {d}\u{b0}", .{@as(u32, v.p.rot) * 90});
+    }
+
+    /// One page, two pages, two pages after a cover.
+    fn cycleSpread(v: *Viewer) void {
+        if (v.doc() == null) return v.toast("No document", .{});
+        v.setView(v.p.rot, switch (v.p.spread) {
+            .single => .double,
+            .double => .cover,
+            .cover => .single,
+        });
+        v.toast("{s}", .{switch (v.p.spread) {
+            .single => "One page",
+            .double => "Two pages",
+            .cover => "Two pages, first page alone",
+        }});
+    }
+
     fn maxScroll(v: *Viewer) [2]f64 {
         const l = v.doc() orelse return .{ 0, 0 };
         return .{ @max(0, l.lay.docWidth() - v.p.vw), @max(0, l.lay.total_h - v.p.vh) };
@@ -2186,7 +2259,7 @@ pub const Viewer = struct {
         v.p.tx = std.math.clamp(x, 0, m[0]);
         v.p.ty = std.math.clamp(y, 0, m[1]);
         if (v.doc()) |l| if (l.lay.total_h > 0) {
-            l.buf.pos = l.lay.anchor(v.p.ty);
+            l.buf.pos = l.lay.upright(l.lay.anchor(v.p.ty));
             if (v.pos_timer == 0) v.pos_timer = c.g_timeout_add_seconds(5, &onSavePos, v);
         };
         // Long jumps are instant; easing across many pages only blurs.
@@ -2203,11 +2276,36 @@ pub const Viewer = struct {
         v.scrollTo(v.p.tx + dx, v.p.ty + dy, animate);
     }
 
+    /// The first page of the current row, except at the end of the document.
     fn currentPage(v: *Viewer) usize {
         const l = v.doc() orelse return 0;
         const m = v.maxScroll();
         if (m[1] > 0 and v.p.ty >= m[1] - 0.5) return l.lay.sizes.len - 1;
         return l.lay.pageAt(v.p.ty + v.p.vh * 0.4);
+    }
+
+    /// The number of the current page, or "3-4" for two side by side.
+    fn pageNumbers(v: *Viewer, l: *Loaded, buf: []u8) []const u8 {
+        const cur = v.currentPage();
+        const first = l.lay.rowFirst(cur);
+        const last = l.lay.rowLast(cur);
+        if (first == last) return std.fmt.bufPrint(buf, "{d}", .{cur + 1}) catch "";
+        return std.fmt.bufPrint(buf, "{d}-{d}", .{ first + 1, last + 1 }) catch "";
+    }
+
+    fn isCurrent(v: *Viewer, l: *Loaded, i: usize) bool {
+        const cur = v.currentPage();
+        return i >= l.lay.rowFirst(cur) and i <= l.lay.rowLast(cur);
+    }
+
+    /// Horizontal scroll position that shows page `i` when it is beside another.
+    fn pageX(v: *Viewer, l: *Loaded, i: usize) f64 {
+        const p = v.p;
+        if (l.lay.rowFirst(i) == l.lay.rowLast(i) or p.zoom_mode == .fit_column) return p.tx;
+        const r = l.lay.pageRect(i);
+        if (r.w <= p.vw) return if (r.x >= p.tx and r.x + r.w <= p.tx + p.vw) p.tx else r.x + (r.w - p.vw) / 2;
+        const cx = p.tx + p.vw / 2;
+        return if (cx > r.x and cx < r.x + r.w) p.tx else r.x - L.pad;
     }
 
     fn gotoPage(v: *Viewer, idx: usize, top: ?f64, push: bool) void {
@@ -2217,7 +2315,7 @@ pub const Viewer = struct {
         // Without a position on the page, reading starts at its first column.
         if (v.p.zoom_mode == .fit_column and top == null) v.fitStop(v.stopNear(l, i, null, 0));
         const y = if (top) |t| l.lay.offsets[i] + t * l.lay.ppu - 12 else l.lay.offsets[i] - L.gap;
-        v.scrollTo(v.p.tx, y, true);
+        v.scrollTo(v.pageX(l, i), y, true);
     }
 
     fn pushJump(v: *Viewer) void {
@@ -2248,7 +2346,7 @@ pub const Viewer = struct {
 
     /// Shows a position from the jump list, or says why there is none.
     fn jumpTo(v: *Viewer, l: *Loaded, to: ?L.Anchor, comptime none: []const u8) void {
-        const a = to orelse return v.toast("{s}", .{if (v.p.jumps.len == 0) "Jump list is empty" else none});
+        const a = l.lay.fromUpright(to orelse return v.toast("{s}", .{if (v.p.jumps.len == 0) "Jump list is empty" else none}));
         if (v.p.zoom_mode == .fit_column) {
             v.fitStop(v.stopNear(l, a.page, a.x_pt, a.offset_pt + v.p.vh / 4 / l.lay.ppu));
         }
@@ -2258,8 +2356,12 @@ pub const Viewer = struct {
     /// The position for the jump list. In column zoom it includes the column.
     fn jumpAnchor(v: *Viewer, l: *Loaded, y: f64) L.Anchor {
         var a = l.lay.anchor(y);
-        if (v.p.zoom_mode == .fit_column) a.x_pt = (v.p.tx + v.p.vw / 2 - l.lay.pageRect(a.page).x) / l.lay.ppu;
-        return a;
+        if (v.p.zoom_mode == .fit_column) {
+            const cx = v.p.tx + v.p.vw / 2;
+            a.page = l.lay.pageAtPoint(cx, y);
+            a.x_pt = (cx - l.lay.pageRect(a.page).x) / l.lay.ppu;
+        }
+        return l.lay.upright(a);
     }
 
     fn setZoom(v: *Viewer, pct: f64) void {
@@ -2288,7 +2390,7 @@ pub const Viewer = struct {
         const top = l.lay.anchor(v.p.ty);
         v.p.zoom_mode = .fit_column;
         v.p.column = s;
-        v.p.column_w = s.rect.w;
+        v.p.column_w = stopW(l, s);
         v.relayout();
         const r = stopRect(l, s);
         const lo = r.y - 12;
@@ -2296,8 +2398,10 @@ pub const Viewer = struct {
         v.toast("Fit column", .{});
     }
 
-    /// The parts of page `i` in reading order; the whole page when it has no text.
+    /// The parts of page `i` in reading order; the whole page when it has no
+    /// text or is turned.
     fn pageStops(v: *Viewer, l: *Loaded, i: usize) []L.Rect {
+        if (l.lay.rot != 0) return &.{};
         const pt = v.pageText(l, i) orelse return &.{};
         return columns.stops(v.gpa, pt.*) catch &.{};
     }
@@ -2335,7 +2439,7 @@ pub const Viewer = struct {
             if (cx > r.x and cx < r.x + r.w and r.y < p.ty + p.vh and r.y + r.h > p.ty) return s;
         };
         const y = p.ty + p.vh / 4;
-        const i = l.lay.pageAt(y);
+        const i = if (l.lay.docWidth() <= p.vw) l.lay.pageAt(y) else l.lay.pageAtPoint(cx, y);
         const o = l.lay.pageRect(i);
         const x: ?f64 = if (o.w > p.vw) (cx - o.x) / l.lay.ppu else null;
         return v.stopNear(l, i, x, (y - o.y) / l.lay.ppu);
@@ -2343,9 +2447,12 @@ pub const Viewer = struct {
 
     /// `s` in document pixels.
     fn stopRect(l: *Loaded, s: Stop) L.Rect {
-        const o = l.lay.pageRect(s.page);
-        const k = l.lay.ppu;
-        return .{ .x = o.x + s.rect.x * k, .y = o.y + s.rect.y * k, .w = s.rect.w * k, .h = s.rect.h * k };
+        return l.lay.toView(s.page, s.rect);
+    }
+
+    /// Width of `s` as shown, in points.
+    fn stopW(l: *Loaded, s: Stop) f64 {
+        return if (l.lay.turned()) s.rect.h else s.rect.w;
     }
 
     /// Horizontal scroll position that centres `s`.
@@ -2359,9 +2466,9 @@ pub const Viewer = struct {
     fn fitStop(v: *Viewer, s: Stop) void {
         const l = v.doc() orelse return;
         v.p.column = s;
-        const w = s.rect.w * l.lay.ppu;
+        const w = stopW(l, s) * l.lay.ppu;
         if (w > v.p.vw - 16 or w < 0.85 * (v.p.vw - 2 * L.pad)) {
-            v.p.column_w = s.rect.w;
+            v.p.column_w = stopW(l, s);
             v.relayout();
         }
         v.p.tx = v.stopX(l, s);
@@ -2475,8 +2582,9 @@ pub const Viewer = struct {
     /// The pages in view in `v.p`, and those with the ones next to them.
     fn nearPages(v: *Viewer, l: *Loaded) struct { first: usize, last: usize, lo: usize, hi: usize } {
         const first = l.lay.pageAt(v.p.sy);
-        const last = @min(l.lay.pageAt(v.p.sy + v.p.vh), first + 8);
-        return .{ .first = first, .last = last, .lo = first -| 1, .hi = @min(l.cache.len - 1, last + 1) };
+        const most: usize = if (v.p.spread == .single) 8 else 17;
+        const last = @min(l.lay.rowLast(l.lay.pageAt(v.p.sy + v.p.vh)), first + most);
+        return .{ .first = first, .last = last, .lo = l.lay.rowFirst(first -| 1), .hi = l.lay.rowLast(@min(l.cache.len - 1, last + 1)) };
     }
 
     /// Starts rendering a stale page in view, or next to the view if `ahead`,
@@ -2489,7 +2597,8 @@ pub const Viewer = struct {
             for (near.first..near.last + 1) |i| if (v.renderPage(l, i)) return true;
             return false;
         }
-        if (v.renderPage(l, near.hi) or v.renderPage(l, near.lo)) return true;
+        for (near.last + 1..near.hi + 1) |i| if (v.renderPage(l, i)) return true;
+        for (near.lo..near.first) |i| if (v.renderPage(l, i)) return true;
         for (l.cache, 0..) |*e, j| if (e.*) |x| if (j + 3 < near.lo or j > near.hi + 3) {
             x.free();
             e.* = null;
@@ -2531,7 +2640,7 @@ pub const Viewer = struct {
         // Changed since the job started.
         if (v.copyFor(b, job.page) == null) return;
         if (job.thumb) {
-            if (v.thumbStale(b, job.page)) setImage(&b.thumbs[job.page], c.cairo_surface_reference(surf).?, job.scale);
+            if (thumbStale(b, job.page, job.scale)) setImage(&b.thumbs[job.page], c.cairo_surface_reference(surf).?, job.scale);
             return v.queueDraw();
         }
         const saved = v.p;
@@ -2547,13 +2656,22 @@ pub const Viewer = struct {
         v.queueDraw();
     }
 
-    fn thumbScale(v: *Viewer, b: *Buffer, i: usize) f64 {
-        return thumbs.fitScale(b.doc.sizes[i], thumbs.box_w, b.thumb_box_h) * v.device_scale;
+    fn thumbScale(v: *Viewer, b: *Buffer, i: usize, turned: bool) f64 {
+        const s = b.doc.sizes[i];
+        const box_h = b.thumb_box_h[@intFromBool(turned)];
+        return thumbs.fitScale(if (turned) .{ .w = s.h, .h = s.w } else s, thumbs.box_w, box_h) * v.device_scale;
     }
 
-    fn thumbStale(v: *Viewer, b: *Buffer, i: usize) bool {
+    /// Whether a thumbnail must be rendered again to be shown at `scale`. One
+    /// that is larger will do: panes can show a document upright and turned.
+    fn thumbStale(b: *Buffer, i: usize, scale: f64) bool {
         const e = b.thumbs[i] orelse return true;
-        return e.outdated or @abs(e.scale - v.thumbScale(b, i)) > 1e-6;
+        return e.outdated or e.scale < scale - 1e-6;
+    }
+
+    /// Height of the thumbnail boxes for the pages as shown.
+    fn thumbBoxH(l: *const Loaded) f64 {
+        return l.buf.thumb_box_h[@intFromBool(l.lay.turned())];
     }
 
     /// Like `renderOne`, for a stale thumbnail drawn in the last frame.
@@ -2561,13 +2679,14 @@ pub const Viewer = struct {
         for (v.thumb_want) |want| {
             const b = want.buf orelse continue;
             if (want.lo >= b.thumbs.len) continue;
-            for (want.lo..@min(want.hi, b.thumbs.len - 1) + 1) |i| if (v.thumbStale(b, i)) {
-                const scale = v.thumbScale(b, i);
+            for (want.lo..@min(want.hi, b.thumbs.len - 1) + 1) |i| {
+                const scale = v.thumbScale(b, i, want.turned);
+                if (!thumbStale(b, i, scale)) continue;
                 const surf = v.renderFrom(b, i, scale, true) orelse continue;
                 setImage(&b.thumbs[i], surf, scale);
                 v.queueDraw();
                 return true;
-            };
+            }
         }
         return false;
     }
@@ -2577,7 +2696,7 @@ pub const Viewer = struct {
     /// The grid for the focused pane's document.
     fn thumbGrid(v: *Viewer) ?thumbs.Grid {
         const l = v.doc() orelse return null;
-        return thumbs.Grid.init(l.lay.sizes.len, v.p.w, l.buf.thumb_box_h);
+        return thumbs.Grid.init(l.lay.sizes.len, v.p.w, thumbBoxH(l));
     }
 
     fn openThumbs(v: *Viewer) void {
@@ -2662,7 +2781,7 @@ pub const Viewer = struct {
         if (!v.strip or x >= thumbs.strip_w) return null;
         const l = v.doc() orelse return null;
         const top = v.stripTop();
-        const cell = l.buf.thumb_box_h + thumbs.label_h;
+        const cell = thumbBoxH(l) + thumbs.label_h;
         const cy = y - top + v.strip_scroll - thumbs.strip_pad;
         if (cy < 0) return null;
         const i: usize = @intFromFloat(@floor(cy / cell));
@@ -2761,13 +2880,20 @@ pub const Viewer = struct {
             .half_up => v.scrollBy(0, -v.p.vh / 2 * nf, true),
             .screen_down => v.scrollScreens(true, n),
             .screen_up => v.scrollScreens(false, n),
-            .next_page => v.gotoPage(v.currentPage() + n, null, false),
+            .next_page => {
+                const l = v.doc() orelse return;
+                var i = v.currentPage();
+                for (0..n) |_| i = @min(l.lay.rowLast(i) + 1, l.lay.sizes.len - 1);
+                v.gotoPage(i, null, false);
+            },
             .prev_page => {
                 const l = v.doc() orelse return;
                 const cur = v.currentPage();
                 // A partially scrolled page counts as the first step back.
-                const base = if (l.lay.offsets[cur] - L.gap < v.p.ty - 2) cur + 1 else cur;
-                v.gotoPage(base -| n, null, false);
+                const partly = l.lay.offsets[cur] - L.gap < v.p.ty - 2;
+                var i = l.lay.rowFirst(cur);
+                for (0..if (partly) n - 1 else n) |_| i = l.lay.rowFirst(i -| 1);
+                v.gotoPage(i, null, false);
             },
             .goto_first => {
                 v.pushJump();
@@ -2784,6 +2910,8 @@ pub const Viewer = struct {
             .fit_width => v.setFit(.fit_width),
             .fit_page => v.setFit(.fit_page),
             .fit_column => v.setFitColumn(),
+            .rotate => v.rotate(n),
+            .two_pages => v.cycleSpread(),
             .search => v.beginLine(.search),
             .command => v.beginLine(.command),
             .search_next => v.nextMatch(true, n),
@@ -3028,6 +3156,8 @@ pub const Viewer = struct {
             .fit_width => v.setFit(.fit_width),
             .fit_page => v.setFit(.fit_page),
             .fit_column => v.setFitColumn(),
+            .rotate => v.rotate(1),
+            .two_pages => v.cycleSpread(),
             .recolor => v.dark = !v.dark,
             .help => v.mode = .help,
             .outline => v.openOutline(),
@@ -3130,7 +3260,7 @@ pub const Viewer = struct {
         };
         v.p.clearSearch();
         v.p.search = .{
-            .scan = .{ .from = l.lay.anchor(v.p.ty), .pages = l.buf.doc.pages.len },
+            .scan = .{ .from = l.lay.readingFrom(v.p.ty), .pages = l.buf.doc.pages.len },
             .case_sensitive = case_sensitive,
             .tx = v.p.tx,
             .ty = v.p.ty,
@@ -3218,9 +3348,9 @@ pub const Viewer = struct {
     fn showMatch(v: *Viewer) void {
         const l = v.doc() orelse return;
         const m = v.p.matches.items[v.p.match_idx orelse return];
-        const r = l.lay.pageRect(m.page);
-        const y = r.y + m.rect.y * l.lay.ppu;
-        const x = r.x + m.rect.x * l.lay.ppu;
+        const r = l.lay.toView(m.page, m.rect);
+        const y = r.y;
+        const x = r.x;
         var ty = v.p.ty;
         var tx = v.p.tx;
         if (y < ty + v.p.vh * 0.1 or y > ty + v.p.vh * 0.8) ty = y - v.p.vh * 0.3;
@@ -3287,7 +3417,7 @@ pub const Viewer = struct {
         const l = v.doc() orelse return v.toast("No document", .{});
         if (name.len == 0) return v.toast("Missing bookmark name", .{});
         const page = v.currentPage();
-        const offset = (v.p.ty - l.lay.offsets[page]) / l.lay.ppu;
+        const offset = l.lay.upright(.{ .page = page, .offset_pt = (v.p.ty - l.lay.offsets[page]) / l.lay.ppu }).offset_pt;
         _ = bmarks.set(&l.buf.bookmarks, v.gpa, name, @intCast(page), offset) catch return v.toast("Out of memory", .{});
         if (l.buf.hash == null) return v.toast("Bookmark {s} set for this session only: the store is unavailable", .{name});
         // Before saving, so that an error from the store replaces it.
@@ -3310,7 +3440,7 @@ pub const Viewer = struct {
     fn jumpToBookmark(v: *Viewer, l: *Loaded, i: usize) void {
         const m = l.buf.bookmarks.items[i];
         v.pushJump();
-        v.scrollTo(v.p.tx, l.lay.resolve(.{ .page = m.page, .offset_pt = m.offset }), true);
+        v.scrollTo(v.p.tx, l.lay.resolve(l.lay.fromUpright(.{ .page = m.page, .offset_pt = m.offset })), true);
     }
 
     fn deleteBookmark(v: *Viewer, name: []const u8) void {
@@ -3492,17 +3622,15 @@ pub const Viewer = struct {
         const l = v.doc() orelse return;
         v.clearLinks();
         const first = if (from_visual) v.sel.page else l.lay.pageAt(v.p.sy);
-        const last = if (from_visual) v.sel.page else l.lay.pageAt(v.p.sy + v.p.vh);
-        const ppu = l.lay.ppu;
+        const last = if (from_visual) v.sel.page else l.lay.rowLast(l.lay.pageAt(v.p.sy + v.p.vh));
         for (first..last + 1) |i| {
             const pt = v.pageText(l, i) orelse continue;
-            const r = l.lay.pageRect(i);
             for (0..pt.chars.len) |k| {
                 if (!pt.wordStart(k)) continue;
-                const ch = pt.chars[k].rect;
-                const x = r.x + ch.x * ppu - v.p.sx;
-                const y = r.y + ch.y * ppu - v.p.sy;
-                if (y < 0 or y + ch.h * ppu > v.p.vh or x < 0 or x > v.p.vw) continue;
+                const r = l.lay.toView(i, pt.chars[k].rect);
+                const x = r.x - v.p.sx;
+                const y = r.y - v.p.sy;
+                if (y < 0 or y + r.h > v.p.vh or x < 0 or x > v.p.vw) continue;
                 v.word_hints.append(v.gpa, .{ .page = i, .idx = k }) catch return;
             }
         }
@@ -3539,14 +3667,10 @@ pub const Viewer = struct {
     }
 
     fn linkRect(v: *Viewer, l: *Loaded, link: docmod.Link) L.Rect {
-        const page = l.lay.pageRect(link.page);
-        const s = l.lay.ppu;
-        return .{
-            .x = page.x + link.rect.x * s - v.p.sx,
-            .y = page.y + link.rect.y * s - v.p.sy,
-            .w = link.rect.w * s,
-            .h = link.rect.h * s,
-        };
+        var r = l.lay.toView(link.page, link.rect);
+        r.x -= v.p.sx;
+        r.y -= v.p.sy;
+        return r;
     }
 
     fn startHints(v: *Viewer, preview: bool) void {
@@ -3554,7 +3678,7 @@ pub const Viewer = struct {
         v.clearLinks();
         v.hint_preview = preview;
         const first = l.lay.pageAt(v.p.sy);
-        const last = l.lay.pageAt(v.p.sy + v.p.vh);
+        const last = l.lay.rowLast(l.lay.pageAt(v.p.sy + v.p.vh));
         var all_read = true;
         for (first..last + 1) |i| {
             l.buf.doc.links(i, &v.links) catch {};
@@ -3708,6 +3832,11 @@ pub const Viewer = struct {
         if (v.p.zoom_mode == .fit_column) if (p.top) |y| {
             v.fitStop(v.stopNear(l, @min(p.index, l.lay.sizes.len - 1), p.left, y));
         };
+        if (v.p.rot != 0) if (p.top) |y| {
+            const i = @min(p.index, l.lay.sizes.len - 1);
+            const r = l.lay.toView(i, .{ .x = p.left orelse 0, .y = y, .w = 0, .h = 0 });
+            return v.scrollTo(r.x - v.p.vw / 2, r.y - v.p.vh / 2, true);
+        };
         var top = p.top;
         if (p.above) top = @max(0, p.top.? - 0.6 * v.p.vh / l.lay.ppu);
         v.gotoPage(p.index, top, false);
@@ -3748,11 +3877,18 @@ pub const Viewer = struct {
 
     fn startVisual(v: *Viewer) void {
         const l = v.doc() orelse return v.toast("No document", .{});
-        const i = v.currentPage();
+        const cur = v.currentPage();
+        // Of two pages side by side, the first one in view that has text.
+        const i = for (l.lay.rowFirst(cur)..l.lay.rowLast(cur) + 1) |k| {
+            const mid = l.lay.pageRect(k).x + l.lay.pageRect(k).w / 2 - v.p.tx;
+            if (mid < 0 or mid > v.p.vw) continue;
+            const pt = v.pageText(l, k) orelse continue;
+            if (pt.chars.len > 0) break k;
+        } else cur;
         const pt = v.pageText(l, i) orelse return v.toast("Cannot read the page text", .{});
         if (pt.chars.len == 0) return v.toast("No selectable text on page {d}", .{i + 1});
         const r = l.lay.pageRect(i);
-        const k = pt.firstBelow(@max(0, (v.p.ty - r.y) / l.lay.ppu));
+        const k = pt.firstBelow(if (v.p.rot == 0) @max(0, (v.p.ty - r.y) / l.lay.ppu) else 0);
         v.sel = .{ .page = i, .anchor = k, .cursor = k };
         v.vcount = 0;
         v.mode = .visual;
@@ -3842,14 +3978,12 @@ pub const Viewer = struct {
         const l = v.doc() orelse return;
         const pt = v.pageText(l, v.sel.page) orelse return;
         if (pt.chars.len == 0) return;
-        const ch = pt.chars[@min(v.sel.cursor, pt.chars.len - 1)].rect;
-        const r = l.lay.pageRect(v.sel.page);
-        const ppu = l.lay.ppu;
-        const y = r.y + ch.y * ppu;
-        const x = r.x + ch.x * ppu;
+        const r = l.lay.toView(v.sel.page, pt.chars[@min(v.sel.cursor, pt.chars.len - 1)].rect);
+        const y = r.y;
+        const x = r.x;
         var tx = v.p.tx;
         var ty = v.p.ty;
-        if (y < ty + 24) ty = y - v.p.vh * 0.25 else if (y + ch.h * ppu > ty + v.p.vh - 24) ty = y + ch.h * ppu - v.p.vh * 0.75;
+        if (y < ty + 24) ty = y - v.p.vh * 0.25 else if (y + r.h > ty + v.p.vh - 24) ty = y + r.h - v.p.vh * 0.75;
         if (x < tx + 16 or x > tx + v.p.vw - 32) tx = x - v.p.vw * 0.3;
         if (tx != v.p.tx or ty != v.p.ty) v.scrollTo(tx, ty, true);
     }
@@ -4100,9 +4234,11 @@ pub const Viewer = struct {
     fn showAnnot(v: *Viewer, ref: AnnotRef) void {
         const l = v.doc() orelse return;
         const a = v.annotAt(l, ref) orelse return;
-        const r = l.lay.pageRect(ref.page);
-        const y = r.y + a.rect.y * l.lay.ppu;
-        if (y < v.p.ty + v.p.vh * 0.1 or y > v.p.ty + v.p.vh * 0.8) v.scrollTo(v.p.tx, y - v.p.vh * 0.3, true);
+        const r = l.lay.toView(ref.page, a.rect);
+        const y = r.y;
+        const aside = r.x + r.w < v.p.tx or r.x > v.p.tx + v.p.vw;
+        const tx = if (aside) r.x - v.p.vw * 0.3 else v.p.tx;
+        if (aside or y < v.p.ty + v.p.vh * 0.1 or y > v.p.ty + v.p.vh * 0.8) v.scrollTo(tx, y - v.p.vh * 0.3, true);
     }
 
     fn annotsKey(v: *Viewer, key: input.Key) void {
@@ -4355,10 +4491,10 @@ pub const Viewer = struct {
 
     fn extendStroke(v: *Viewer, x: f64, y: f64, pressure: ?f64) void {
         const l = v.doc() orelse return;
-        const r = l.lay.pageRect(v.stroke_page);
-        const ppu = l.lay.ppu;
-        const px = std.math.clamp((x + v.p.sx - r.x) / ppu, 0, r.w / ppu);
-        const py = std.math.clamp((y + v.p.sy - r.y) / ppu, 0, r.h / ppu);
+        const s = l.lay.sizes[v.stroke_page];
+        const at = l.lay.toPage(v.stroke_page, x + v.p.sx, y + v.p.sy);
+        const px = std.math.clamp(at[0], 0, s.w);
+        const py = std.math.clamp(at[1], 0, s.h);
         if (v.tool == .eraser) return v.eraseAt(v.stroke_page, px, py);
         v.stroke.append(v.gpa, .{ .x = px, .y = py, .p = pressure }) catch {};
         v.queueDraw();
@@ -4526,10 +4662,10 @@ pub const Viewer = struct {
         const l = v.doc() orelse return null;
         const dx = x + v.p.sx;
         const dy = y + v.p.sy;
-        const i = l.lay.pageAt(dy);
-        const r = l.lay.pageRect(i);
-        if (!r.contains(dx, dy)) return null;
-        return .{ .page = i, .x = (dx - r.x) / l.lay.ppu, .y = (dy - r.y) / l.lay.ppu };
+        const i = l.lay.pageAtPoint(dx, dy);
+        if (!l.lay.pageRect(i).contains(dx, dy)) return null;
+        const at = l.lay.toPage(i, dx, dy);
+        return .{ .page = i, .x = at[0], .y = at[1] };
     }
 
     /// Starts moving `a` (free text or sticky note); false when it cannot move.
@@ -4699,14 +4835,16 @@ pub const Viewer = struct {
         v.vcount = 0;
         const step: f64 = if (ch >= 'A' and ch <= 'Z') 20 else 2;
         const d = n * step;
-        switch (ch) {
-            'h', 'H' => v.moveTo(m.x - d, m.y),
-            'l', 'L' => v.moveTo(m.x + d, m.y),
-            'j', 'J' => v.moveTo(m.x, m.y + d),
-            'k', 'K' => v.moveTo(m.x, m.y - d),
-            'q' => v.endMove(false),
-            else => {},
-        }
+        const by: [2]f64 = switch (ch) {
+            'h', 'H' => .{ -d, 0 },
+            'l', 'L' => .{ d, 0 },
+            'j', 'J' => .{ 0, d },
+            'k', 'K' => .{ 0, -d },
+            'q' => return v.endMove(false),
+            else => return,
+        };
+        const step_ = L.turnBack(v.p.rot, by[0], by[1]);
+        v.moveTo(m.x + step_[0], m.y + step_[1]);
     }
 
     /// The free text or note at (x, y) in pane coordinates.
@@ -4766,17 +4904,26 @@ pub const Viewer = struct {
         const max_h = space - L.preview_margin - 60; // Link gap, header and padding.
         if (link.target == .page and max_w > 0 and max_h > 0) {
             const dest = link.target.page;
-            const size = l.lay.sizes[dest.index];
+            const size = l.lay.viewSize(dest.index);
             var caption: ?L.PreviewCaption = null;
             if (dest.top) |top| {
                 if (v.pageText(l, dest.index)) |pt| caption = pt.previewCaption(top);
             }
             const scale = l.lay.ppu;
-            const crop = L.previewCrop(size, scale, dest.left, dest.top, caption, .{ .w = max_w, .h = max_h });
+            const room: L.Size = .{ .w = max_w, .h = max_h };
+            var crop = L.previewCrop(size, scale, dest.left, dest.top, caption, room);
+            if (l.lay.rot != 0) {
+                // The text can go on to any side, so show all around it.
+                crop = L.previewCrop(size, scale, null, null, null, room);
+                if (dest.top) |top| {
+                    const on = l.lay.rectOn(dest.index, .{ .x = dest.left orelse 0, .y = top, .w = 0, .h = 0 });
+                    crop.scrollBy(on.x - crop.w / 2 - crop.x, on.y - crop.h / 2 - crop.y);
+                }
+            }
             const render_scale = v.renderScale(l, dest.index);
             const density = render_scale / scale;
             // Keep the page so scrolling only changes which pixels we paint.
-            if (l.buf.doc.render(dest.index, render_scale, false)) |sf| {
+            if (turnSurface(l.buf.doc.render(dest.index, render_scale, false), l.lay.rot)) |sf| {
                 v.recolorOverlay(sf);
                 c.cairo_surface_set_device_scale(sf, density, density);
                 v.preview.?.surface = sf;
@@ -4819,9 +4966,9 @@ pub const Viewer = struct {
             for (v.pageAnnots(l, p.page), 0..) |a, k| {
                 const r = a.rect;
                 const on_badge = hasBadge(a) and blk: {
-                    const b = badgeCenter(a, ppu, pr.w, pr.h);
+                    const b = badgeCenter(l.lay.rectOn(p.page, r), ppu, pr.w, pr.h);
                     const half = (badge_w / 2 + 2) * badgeScale(ppu);
-                    break :blk @abs(p.x * ppu - b[0]) <= half and @abs(p.y * ppu - b[1]) <= half;
+                    break :blk @abs(x + v.p.sx - pr.x - b[0]) <= half and @abs(y + v.p.sy - pr.y - b[1]) <= half;
                 };
                 if (on_badge or (a.contents.len > 0 and a.kind != .free_text and p.x >= r.x - 2 and p.x <= r.x + r.w + 2 and p.y >= r.y - 2 and p.y <= r.y + r.h + 2)) {
                     found = .{ .page = p.page, .idx = k };
@@ -4975,8 +5122,9 @@ pub const Viewer = struct {
     fn drawPaneLabel(v: *Viewer, cr: *c.cairo_t, focused: bool) void {
         const p = v.p;
         var buf: [320]u8 = undefined;
+        var nbuf: [48]u8 = undefined;
         const txt = if (v.doc()) |l|
-            std.fmt.bufPrint(&buf, "{s}  {d}/{d}", .{ std.fs.path.basename(l.buf.doc.path), v.currentPage() + 1, l.lay.sizes.len }) catch "?"
+            std.fmt.bufPrint(&buf, "{s}  {s}/{d}", .{ std.fs.path.basename(l.buf.doc.path), v.pageNumbers(l, &nbuf), l.lay.sizes.len }) catch "?"
         else
             "Empty";
         const tw = @min(measure(cr, txt, v.f_ui), @max(20, p.w - 80));
@@ -5102,7 +5250,10 @@ pub const Viewer = struct {
                 const f = ppu / e.scale;
                 const tw: f64 = @floatFromInt(c.cairo_image_surface_get_width(e.surface));
                 const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
-                v.snapPage(s, l.buf, i, t, page, rect(x, y, tw * f, th * f), c.GSK_SCALING_FILTER_LINEAR, ppu);
+                const size = l.lay.sizes[i];
+                const o = v.pushTurn(s, .{ .x = x, .y = y, .w = r.w, .h = r.h }, l.lay.rot);
+                defer if (l.lay.rot != 0) c.gtk_snapshot_restore(s);
+                v.snapPage(s, l.buf, i, t, rect(o[0], o[1], size.w * ppu, size.h * ppu), rect(o[0], o[1], tw * f, th * f), c.GSK_SCALING_FILTER_LINEAR, ppu);
             } else {
                 if (v.dark) fillRgb8(s, v.cfg.settings.recolor_lightcolor, x, y, r.w, r.h) else fillRgba(s, 1, 1, 1, 1, x, y, r.w, r.h);
             }
@@ -5122,6 +5273,30 @@ pub const Viewer = struct {
         }
         const near = v.nearPages(l);
         for (near.lo..near.hi + 1) |j| if (v.stale(l, j)) return v.scheduleRender();
+    }
+
+    /// Lets a page that is shown in `r` after `rot` quarter turns be drawn as if
+    /// it were upright, with its corner at the returned point. The caller
+    /// restores `s` if `rot` is not 0.
+    fn pushTurn(v: *Viewer, s: *c.GtkSnapshot, r: L.Rect, rot: u2) [2]f64 {
+        if (rot == 0) return .{ r.x, r.y };
+        const o = L.turnOrigin(r, rot);
+        c.gtk_snapshot_save(s);
+        // On whole pixels, so that the image stays sharp.
+        c.gtk_snapshot_translate(s, &point(v.snap(o[0]), v.snap(o[1])));
+        c.gtk_snapshot_rotate(s, 90 * @as(f32, rot));
+        return .{ 0, 0 };
+    }
+
+    /// The same for cairo, for page `i` at (x, y). The caller always restores `cr`.
+    fn turnCairo(cr: *c.cairo_t, l: *Loaded, i: usize, x: f64, y: f64) [2]f64 {
+        c.cairo_save(cr);
+        if (l.lay.rot == 0) return .{ x, y };
+        const r = l.lay.pageRect(i);
+        const o = L.turnOrigin(.{ .x = x, .y = y, .w = r.w, .h = r.h }, l.lay.rot);
+        c.cairo_translate(cr, o[0], o[1]);
+        c.cairo_rotate(cr, @as(f64, l.lay.rot) * pi / 2);
+        return .{ 0, 0 };
     }
 
     /// Page `i` of `b`, its image `t` drawn at `img` and clipped to `clip`
@@ -5169,7 +5344,7 @@ pub const Viewer = struct {
         const r = l.lay.pageRect(i);
         for (v.pageAnnots(l, i)) |a| {
             if (!hasBadge(a)) continue;
-            const b = badgeCenter(a, ppu, r.w, r.h);
+            const b = badgeCenter(l.lay.rectOn(i, a.rect), ppu, r.w, r.h);
             // Drawn at its 100%-zoom size around (0, 0), scaled with the page.
             c.cairo_save(cr);
             defer c.cairo_restore(cr);
@@ -5213,12 +5388,29 @@ pub const Viewer = struct {
     }
 
     /// The dragged annotation, search matches, hints and selection marks.
+    /// Labels and badges stay upright on turned pages; the rest turns with them.
     fn drawPageMarks(v: *Viewer, cr: *c.cairo_t, l: *Loaded, i: usize, x: f64, y: f64) void {
+        {
+            const o = turnCairo(cr, l, i, x, y);
+            defer c.cairo_restore(cr);
+            v.drawMatches(cr, l, i, o[0], o[1]);
+        }
+        v.drawBadges(cr, l, i, x, y);
+        if (!v.isFocus()) return;
+        if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
+        const o = turnCairo(cr, l, i, x, y);
+        defer c.cairo_restore(cr);
+        if (v.mode == .draw and v.drawing and v.stroke_page == i) v.drawStroke(cr, l, o[0], o[1]);
+        v.drawAnnotMarks(cr, l, i, o[0], o[1]);
+    }
+
+    /// The dragged annotation and the search matches.
+    fn drawMatches(v: *Viewer, cr: *c.cairo_t, l: *Loaded, i: usize, x: f64, y: f64) void {
         const ppu = l.lay.ppu;
-        const r = l.lay.pageRect(i);
+        const s = l.lay.sizes[i];
         if (v.moving) |m| if (m.buf == l.buf and m.page == i) if (m.sprite) |sp| {
             c.cairo_save(cr);
-            c.cairo_rectangle(cr, x, y, r.w, r.h);
+            c.cairo_rectangle(cr, x, y, s.w * ppu, s.h * ppu);
             c.cairo_clip(cr);
             c.cairo_translate(cr, x + (m.x + m.sprite_dx) * ppu, y + (m.y + m.sprite_dy) * ppu);
             const f = ppu / m.sprite_scale;
@@ -5243,13 +5435,6 @@ pub const Viewer = struct {
                 setColor(cr, theme.match, 0.38);
                 c.cairo_fill(cr);
             }
-        }
-
-        v.drawBadges(cr, l, i, x, y);
-        if (v.isFocus()) {
-            if (v.mode == .hints) v.drawHints(cr, l, i, x, y);
-            if (v.mode == .draw and v.drawing and v.stroke_page == i) v.drawStroke(cr, l, x, y);
-            v.drawAnnotMarks(cr, l, i, x, y);
         }
     }
 
@@ -5394,10 +5579,9 @@ pub const Viewer = struct {
     fn drawHover(v: *Viewer, cr: *c.cairo_t, l: *Loaded, w: f64) void {
         const ref = v.p.hover orelse return;
         const a = v.annotAt(l, ref) orelse return;
-        const ppu = l.lay.ppu;
-        const r = l.lay.pageRect(ref.page);
-        const ax = r.x - v.p.sx + a.rect.x * ppu;
-        const ay = r.y - v.p.sy + a.rect.y * ppu;
+        const r = l.lay.toView(ref.page, a.rect);
+        const ax = r.x - v.p.sx;
+        const ay = r.y - v.p.sy;
         const cw = @min(340, w - 24);
         const lay = wrapLayout(cr, a.contents, v.f_ui, cw - 28, 10) orelse return;
         defer c.g_object_unref(lay);
@@ -5406,7 +5590,7 @@ pub const Viewer = struct {
         c.pango_layout_get_pixel_size(lay, &tw, &th);
         const ch = @as(f64, @floatFromInt(th)) + 50;
         const cx = std.math.clamp(ax, 12, @max(12, w - cw - 12));
-        var cy = ay + a.rect.h * ppu + 8;
+        var cy = ay + r.h + 8;
         if (cy + ch > v.p.vh - 8) cy = ay - ch - 8;
         cy = @max(8, cy);
         cardBg(cr, cx, cy, cw, ch, 10, .hard);
@@ -5550,9 +5734,10 @@ pub const Viewer = struct {
             if (lk.page != page) continue;
             const lab = hints.label(i, v.hint_len, &buf);
             if (!std.mem.startsWith(u8, lab, typed)) continue;
-            const lx = x + lk.rect.x * ppu;
-            const ly = y + lk.rect.y * ppu;
-            roundRect(cr, lx - 1, ly - 1, lk.rect.w * ppu + 2, lk.rect.h * ppu + 2, 3);
+            const r = l.lay.rectOn(page, lk.rect);
+            const lx = x + r.x;
+            const ly = y + r.y;
+            roundRect(cr, lx - 1, ly - 1, r.w + 2, r.h + 2, 3);
             setColor(cr, theme.hint, 0.18);
             c.cairo_fill(cr);
 
@@ -5587,11 +5772,11 @@ pub const Viewer = struct {
             if (h.page != page) continue;
             const lab = hints.label(i, v.hint_len, &buf);
             if (!std.mem.startsWith(u8, lab, typed)) continue;
-            const ch = pt.chars[h.idx].rect;
+            const ch = l.lay.rectOn(page, pt.chars[h.idx].rect);
             // Drawn at its 100%-zoom size around (0, 0), scaled with the page.
             c.cairo_save(cr);
             defer c.cairo_restore(cr);
-            c.cairo_translate(cr, x + ch.x * ppu, y + (ch.y + ch.h / 2) * ppu);
+            c.cairo_translate(cr, x + ch.x, y + ch.y + ch.h / 2);
             c.cairo_scale(cr, badgeScale(ppu), badgeScale(ppu));
             const tw = measure(cr, lab, v.f_mono);
             const bw = tw + 6;
@@ -5683,8 +5868,11 @@ pub const Viewer = struct {
     }
 
     /// One thumbnail in its box at (x, y): page image, frame and number.
-    fn drawThumb(v: *Viewer, cr: *c.cairo_t, b: *Buffer, i: usize, x: f64, y: f64, selected: bool, current: bool, out: *Images) void {
-        const r = thumbs.pageRect(b.doc.sizes[i], x, y, b.thumb_box_h);
+    fn drawThumb(v: *Viewer, cr: *c.cairo_t, l: *Loaded, i: usize, x: f64, y: f64, selected: bool, out: *Images) void {
+        const b = l.buf;
+        const box_h = thumbBoxH(l);
+        const current = v.isCurrent(l, i);
+        const r = thumbs.pageRect(l.lay.viewSize(i), x, y, box_h);
         // Shadow, then the page or a placeholder until it is rendered.
         roundRect(cr, r.x - 1, r.y + 1, r.w + 2, r.h + 3, 3);
         c.cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
@@ -5692,9 +5880,9 @@ pub const Viewer = struct {
         const tex = if (b.thumbs[i]) |*e| e.texture() else null;
         if (tex) |t| {
             const e = b.thumbs[i].?;
-            const k = r.w / @as(f64, @floatFromInt(c.cairo_image_surface_get_width(e.surface)));
+            const k = (if (l.lay.turned()) r.h else r.w) / @as(f64, @floatFromInt(c.cairo_image_surface_get_width(e.surface)));
             const th: f64 = @floatFromInt(c.cairo_image_surface_get_height(e.surface));
-            out.add(t, r, th * k, b, i);
+            out.add(t, r, th * k, b, i, l.lay.rot);
         } else {
             c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
             if (v.dark) setRgb8(cr, v.cfg.settings.recolor_lightcolor) else c.cairo_set_source_rgb(cr, 1, 1, 1);
@@ -5709,7 +5897,7 @@ pub const Viewer = struct {
         var nbuf: [16]u8 = undefined;
         const num = std.fmt.bufPrint(&nbuf, "{d}", .{i + 1}) catch "";
         const nw = measure(cr, num, v.f_mono);
-        const ly = y + b.thumb_box_h + thumbs.label_h / 2 + 2;
+        const ly = y + box_h + thumbs.label_h / 2 + 2;
         if (selected) {
             roundRect(cr, x + (thumbs.box_w - nw) / 2 - 7, ly - 9, nw + 14, 18, 9);
             setColor(cr, theme.accent, 1);
@@ -5732,18 +5920,17 @@ pub const Viewer = struct {
     fn drawGrid(v: *Viewer, cr: *c.cairo_t, w: f64, h: f64, out: *Images) void {
         const l = v.doc() orelse return;
         const b = l.buf;
-        const g = thumbs.Grid.init(l.lay.sizes.len, w, b.thumb_box_h);
+        const g = thumbs.Grid.init(l.lay.sizes.len, w, thumbBoxH(l));
         v.thumb_scroll = std.math.clamp(v.thumb_scroll, 0, @max(0, g.height() - h));
         setColor(cr, theme.canvas, 1);
         c.cairo_paint(cr);
         const vis = g.visible(v.thumb_scroll, h);
-        const cur = v.currentPage();
         for (vis[0]..vis[1] + 1) |i| {
             const o = g.cell(i);
-            v.drawThumb(cr, b, i, o[0], o[1] - v.thumb_scroll, i == v.thumb_sel, i == cur, out);
+            v.drawThumb(cr, l, i, o[0], o[1] - v.thumb_scroll, i == v.thumb_sel, out);
         }
         // Render a row beyond each edge so short scrolls find pages ready.
-        v.thumb_want[0] = .{ .buf = b, .lo = vis[0] -| g.cols, .hi = @min(g.n - 1, vis[1] + g.cols) };
+        v.thumb_want[0] = .{ .buf = b, .turned = l.lay.turned(), .lo = vis[0] -| g.cols, .hi = @min(g.n - 1, vis[1] + g.cols) };
         if (v.thumbsMissing(v.thumb_want[0])) v.scheduleRender();
         if (g.height() > h) {
             const track = h - 12;
@@ -5777,7 +5964,7 @@ pub const Viewer = struct {
         const l = v.doc() orelse return;
         const b = l.buf;
         const n = l.lay.sizes.len;
-        const cell = b.thumb_box_h + thumbs.label_h;
+        const cell = thumbBoxH(l) + thumbs.label_h;
         const total = 2 * thumbs.strip_pad + @as(f64, @floatFromInt(n)) * cell;
         const cur = v.currentPage();
         if (v.strip_page != cur) {
@@ -5794,10 +5981,10 @@ pub const Viewer = struct {
         while (i < n) : (i += 1) {
             const y = top + thumbs.strip_pad + @as(f64, @floatFromInt(i)) * cell - v.strip_scroll;
             if (y > top + h) break;
-            v.drawThumb(cr, b, i, thumbs.strip_pad, y, false, i == cur, out);
+            v.drawThumb(cr, l, i, thumbs.strip_pad, y, false, out);
             last = i;
         }
-        v.thumb_want[1] = .{ .buf = b, .lo = first -| 2, .hi = @min(n - 1, last + 2) };
+        v.thumb_want[1] = .{ .buf = b, .turned = l.lay.turned(), .lo = first -| 2, .hi = @min(n - 1, last + 2) };
         if (v.thumbsMissing(v.thumb_want[1])) v.scheduleRender();
         setColor(cr, theme.border, 1);
         c.cairo_rectangle(cr, thumbs.strip_w - 1, top, 1, h);
@@ -5806,7 +5993,7 @@ pub const Viewer = struct {
 
     fn thumbsMissing(v: *Viewer, want: ThumbWant) bool {
         const b = want.buf orelse return false;
-        for (want.lo..want.hi + 1) |i| if (v.thumbStale(b, i)) return true;
+        for (want.lo..want.hi + 1) |i| if (thumbStale(b, i, v.thumbScale(b, i, want.turned))) return true;
         return false;
     }
 
@@ -5986,6 +6173,8 @@ pub const Viewer = struct {
         .{ "D", "draw: pen, line, arrow, shapes" },
         .{ "+  -  z", "zoom in / out / 100%" },
         .{ "s  a  c", "fit width / page / column" },
+        .{ "d", "one page / two side by side" },
+        .{ "r", "rotate the pages" },
         .{ "/", "search (smart case)" },
         .{ "n  N", "next / previous match" },
         .{ "i  ^r", "dark pages" },
@@ -6192,7 +6381,8 @@ pub const Viewer = struct {
             const z = std.fmt.bufPrint(&buf, "{d:.0}%{s}", .{ v.p.zoom_pct, zoom_word }) catch "";
             rx -= drawRight(cr, z, v.f_ui, rx, mid, theme.muted) + 18;
             var pbuf: [48]u8 = undefined;
-            const p = std.fmt.bufPrint(&pbuf, "{d} / {d}", .{ v.currentPage() + 1, ld.lay.sizes.len }) catch "";
+            var nbuf: [48]u8 = undefined;
+            const p = std.fmt.bufPrint(&pbuf, "{s} / {d}", .{ v.pageNumbers(ld, &nbuf), ld.lay.sizes.len }) catch "";
             rx -= drawRight(cr, p, v.f_mono, rx, mid, theme.fg) + 18;
             const total = v.p.matches.items.len;
             if (total > 0 or v.p.search != null) {
@@ -6316,20 +6506,25 @@ pub const Viewer = struct {
 /// Thumbnail textures collected while their chrome is drawn in cairo, then
 /// added on top as texture nodes.
 const Images = struct {
-    items: [256]struct { tex: *c.GdkTexture, r: L.Rect, h: f64, buf: *Buffer, page: usize } = undefined,
+    items: [256]struct { tex: *c.GdkTexture, r: L.Rect, h: f64, buf: *Buffer, page: usize, rot: u2 } = undefined,
     n: usize = 0,
 
-    /// Texture `t` of page `page` clipped to `r`, drawn `h` tall from r's top.
-    fn add(self: *Images, t: *c.GdkTexture, r: L.Rect, h: f64, b: *Buffer, page: usize) void {
+    /// Texture `t` of page `page` clipped to `r`, drawn `h` tall from r's top
+    /// before turning.
+    fn add(self: *Images, t: *c.GdkTexture, r: L.Rect, h: f64, b: *Buffer, page: usize, rot: u2) void {
         if (self.n == self.items.len) return;
-        self.items[self.n] = .{ .tex = t, .r = r, .h = h, .buf = b, .page = page };
+        self.items[self.n] = .{ .tex = t, .r = r, .h = h, .buf = b, .page = page, .rot = rot };
         self.n += 1;
     }
 
     fn snap(self: *const Images, v: *Viewer, s: *c.GtkSnapshot) void {
         for (self.items[0..self.n]) |it| {
-            const k = it.r.w / it.buf.doc.sizes[it.page].w;
-            v.snapPage(s, it.buf, it.page, it.tex, rect(it.r.x, it.r.y, it.r.w, it.r.h), rect(it.r.x, it.r.y, it.r.w, it.h), c.GSK_SCALING_FILTER_TRILINEAR, k);
+            const w = if (it.rot % 2 == 1) it.r.h else it.r.w;
+            const h = if (it.rot % 2 == 1) it.r.w else it.r.h;
+            const k = w / it.buf.doc.sizes[it.page].w;
+            const o = v.pushTurn(s, it.r, it.rot);
+            defer if (it.rot != 0) c.gtk_snapshot_restore(s);
+            v.snapPage(s, it.buf, it.page, it.tex, rect(o[0], o[1], w, h), rect(o[0], o[1], w, it.h), c.GSK_SCALING_FILTER_TRILINEAR, k);
         }
     }
 };
@@ -6469,14 +6664,33 @@ fn hasBadge(a: docmod.Annot) bool {
 
 /// Where the comment badge of `a` goes, in pixels from the page's top-left:
 /// just outside the top-right corner of the annotation, kept on the page
-/// (`pw`, `ph` are the page size in pixels).
-fn badgeCenter(a: docmod.Annot, ppu: f64, pw: f64, ph: f64) [2]f64 {
+/// (`pw`, `ph` are the page size in pixels, `a` is on the page as shown).
+fn badgeCenter(a: L.Rect, ppu: f64, pw: f64, ph: f64) [2]f64 {
     const k = badgeScale(ppu);
     const half = (badge_w / 2 + 2) * k;
     return .{
-        std.math.clamp((a.rect.x + a.rect.w) * ppu + 3 * k, half, @max(half, pw - half)),
-        std.math.clamp(a.rect.y * ppu + 1 * k, half, @max(half, ph - half)),
+        std.math.clamp(a.x + a.w + 3 * k, half, @max(half, pw - half)),
+        std.math.clamp(a.y + 1 * k, half, @max(half, ph - half)),
     };
+}
+
+/// `surf` after `rot` quarter turns. Takes ownership of it.
+fn turnSurface(surf: ?*c.cairo_surface_t, rot: u2) ?*c.cairo_surface_t {
+    const from_ = surf orelse return null;
+    if (rot == 0) return from_;
+    defer c.cairo_surface_destroy(from_);
+    const w = c.cairo_image_surface_get_width(from_);
+    const h = c.cairo_image_surface_get_height(from_);
+    const side = rot % 2 == 1;
+    const out = c.cairo_image_surface_create(c.cairo_image_surface_get_format(from_), if (side) h else w, if (side) w else h) orelse return null;
+    const cr = c.cairo_create(out);
+    defer c.cairo_destroy(cr);
+    const o = L.turnOrigin(.{ .x = 0, .y = 0, .w = @floatFromInt(if (side) h else w), .h = @floatFromInt(if (side) w else h) }, rot);
+    c.cairo_translate(cr, o[0], o[1]);
+    c.cairo_rotate(cr, @as(f64, rot) * pi / 2);
+    c.cairo_set_source_surface(cr, from_, 0, 0);
+    c.cairo_paint(cr);
+    return out;
 }
 
 /// Pen pressure (0..1) of the gesture's current event, when the device reports it.
@@ -6940,16 +7154,15 @@ fn onDragUpdate(gesture: ?*anyopaque, ox: f64, oy: f64, data: c.gpointer) callco
         }
         const m = v.moving orelse return;
         const ppu = (v.doc() orelse return).lay.ppu;
-        return v.moveTo(m.ox + ox / ppu, m.oy + oy / ppu);
+        const by = L.turnBack(v.p.rot, ox / ppu, oy / ppu);
+        return v.moveTo(m.ox + by[0], m.oy + by[1]);
     }
     if (!v.drag_select) return v.scrollTo(v.drag_x - ox, v.drag_y - oy, false);
     if (!v.sel_drag and ox * ox + oy * oy < 16) return;
     const l = v.doc() orelse return;
     const pt = v.pageText(l, v.drag_page) orelse return;
-    const r = l.lay.pageRect(v.drag_page);
-    const px = (v.drag_bx + ox + v.p.sx - r.x) / l.lay.ppu;
-    const py = (v.drag_by + oy + v.p.sy - r.y) / l.lay.ppu;
-    v.sel = .{ .page = v.drag_page, .anchor = v.drag_anchor, .cursor = pt.nearest(px, py) orelse return };
+    const at = l.lay.toPage(v.drag_page, v.drag_bx + ox + v.p.sx, v.drag_by + oy + v.p.sy);
+    v.sel = .{ .page = v.drag_page, .anchor = v.drag_anchor, .cursor = pt.nearest(at[0], at[1]) orelse return };
     v.sel_drag = true;
     v.mode = .visual;
     v.queueDraw();

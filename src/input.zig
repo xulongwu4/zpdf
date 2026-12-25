@@ -43,6 +43,8 @@ pub const Action = enum {
     fit_width,
     fit_page,
     fit_column,
+    rotate,
+    two_pages,
     search,
     search_next,
     search_prev,
@@ -224,6 +226,8 @@ pub const Parser = struct {
             's', 'w' => .fit_width,
             'a' => .fit_page,
             'c' => .fit_column,
+            'r' => .rotate,
+            'd' => .two_pages,
             '/' => .search,
             'n' => .search_next,
             'N' => .search_prev,
@@ -320,6 +324,8 @@ pub const Command = union(enum) {
     fit_width,
     fit_page,
     fit_column,
+    rotate,
+    two_pages,
     recolor,
     help,
     outline,
@@ -396,6 +402,8 @@ pub fn parseCommand(line: []const u8) Command {
         if (eq(arg, &.{ "column", "c" })) return .fit_column;
         return .unknown;
     }
+    if (eq(name, &.{"rotate"})) return .rotate;
+    if (eq(name, &.{"two-pages"})) return .two_pages;
     if (eq(name, &.{ "recolor", "dark" })) return .recolor;
     if (eq(name, &.{ "h", "help" })) return .help;
     if (eq(name, &.{ "toc", "outline", "index" })) return .outline;
@@ -540,6 +548,8 @@ test "tabs and windows" {
     try t.expectEqual(Action.scroll_down, p.feed(.ch('j')).action);
     try t.expectEqual(Action.tab_next, p.feed(.{ .special = .page_down, .ctrl = true }).action);
     try t.expectEqual(Action.print, p.feed(.{ .char = 'p', .ctrl = true }).action);
+    try t.expectEqual(Action.two_pages, feedStr(&p, "d").action);
+    try t.expectEqual(Result{ .action = .rotate, .count = 3 }, feedStr(&p, "3r"));
 }
 
 test "tab and window commands" {
@@ -570,6 +580,8 @@ test "commands" {
     try t.expectEqual(Command{ .reload = true }, parseCommand("e!"));
     try t.expectEqual(true, parseCommand("open! /tmp/a.pdf").open.force);
     try t.expectEqual(Command.print, parseCommand("print"));
+    try t.expectEqual(Command.rotate, parseCommand("rotate"));
+    try t.expectEqual(Command.two_pages, parseCommand("two-pages"));
     try t.expectEqual(Command.annots, parseCommand("annots"));
     try t.expectEqual(Command.figures, parseCommand("figures"));
     try t.expectEqual(@as(u32, 12), parseCommand("12").page);

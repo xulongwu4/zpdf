@@ -41,6 +41,8 @@ the application launcher.
 | `p` | preview a link by its hint label; `j` / `k` scroll, Enter follows, Esc dismisses |
 | `+` `-` `z` | zoom in / out / 100% |
 | `s` `a` `c` | fit width / fit page / fit column |
+| `d` | two pages side by side; again: with the first page alone, like a cover; again: one page (see [Two pages and rotation](#two-pages-and-rotation)) |
+| `r` | rotate the pages a quarter turn clockwise; `3r` turns them the other way |
 | `/`, `n` `N` | search (smart case), next / previous match; a long document is searched from the current page on while you read. In a PDF, a match can continue on the next line, but not on a third |
 | `i` or `^r` | dark pages (recolor that keeps hues) |
 | `^v` | paste into the search, command, comment or password prompt; line breaks become spaces |
@@ -93,7 +95,20 @@ are read.
 `c` fits the column you are reading to the width of the pane. `space` then goes down that column and on to
 the top of the next one, and `^b` goes back the same way. Titles, wide figures and tables get a stop of their own,
 and the zoom changes only when the width clearly differs. Links, and `^o` after them, go to the right column.
-On a page without text, such as a scan, `c` fits the whole page width. `s`, `a` or any other zoom ends it.
+On a page without text, such as a scan, and on rotated pages, `c` fits the whole page width. `s`, `a` or any other zoom ends it.
+
+### Two pages and rotation
+
+`d` puts two pages side by side, first as 1-2, 3-4 and then as 2-3, 4-5 with page 1 alone, which is right for most
+books. `J` and `K` then move by two pages, and the status bar shows both page numbers.
+
+`r` rotates all pages of the document in the pane. This changes only the view: the PDF, `:w` and printing stay as they
+are. Text boxes and notes that you add follow the direction of the page in the PDF, so on a rotated page they are
+rotated too.
+
+Both belong to the pane. A split takes them over and `:restore` brings them back. Rotation ends when you open another
+document in the pane, and zpdf does not remember it for a document. A mark or bookmark that was set on a page turned
+to the side leads to the right page in another rotation, but not always to the same line.
 
 ## Thumbnails
 
@@ -166,7 +181,7 @@ compare the text, so an unrelated document with the same path opens there too.
 ## Sessions
 
 When a window with two or more panes that show a document closes, zpdf saves its tabs and panes.
-`:restore` opens them again, each at its page and zoom, after the tabs that are already open.
+`:restore` opens them again, each at its page, zoom and rotation, after the tabs that are already open.
 Horizontal scroll is not saved.
 
 There is one session, in `$XDG_STATE_HOME/zpdf/session.json`: the last such window to close replaces
@@ -410,7 +425,7 @@ to documents opened afterwards.
 `<Space>`, `<CR>`, `<Esc>`, `<Tab>`, `<BS>`, `<Up>`, `<PageDown>`, `<Home>`, `<F1>`, `<lt>`.
 Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-down`, `half-up`,
 `screen-down`, `screen-up`, `next-page`, `prev-page`, `goto-first`, `goto-last`, `zoom-in`,
-`zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `fit-column`, `search`, `search-next`, `search-prev`,
+`zoom-out`, `zoom-reset`, `fit-width`, `fit-page`, `fit-column`, `rotate`, `two-pages`, `search`, `search-next`, `search-prev`,
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
 `figures`, `bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
@@ -429,6 +444,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:42`, `:page 42` | go to page 42 |
 | `:open <path>`, `:open! <path>` | open in the current pane |
 | `:zoom 150`, `:zoom width`, `:fit page`, `:fit column` | zoom |
+| `:two-pages`, `:rotate` | same as `d` and `r` |
 | `:dark`, `:toc`, `:fs`, `:annots`, `:figures`, `:bmarks`, `:help` | toggles and panels |
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
@@ -456,7 +472,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `src/pdfgen.zig` | blank PDF whose pages hold a DjVu document's annotations |
 | `src/text.zig` | page text model: cursor motions and selection rectangles |
 | `src/columns.zig` | reading order and columns of a page |
-| `src/layout.zig` | page layout and zoom fitting |
+| `src/layout.zig` | page layout: rows of one or two pages, rotation, zoom fitting |
 | `src/input.zig` | vim-style key parser and `:` command parser |
 | `src/config.zig` | `zpdfrc` parser: options, key bindings, colors |
 | `src/complete.zig` | command-line completion: candidates for commands, options, actions |

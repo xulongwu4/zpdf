@@ -15,6 +15,9 @@ pub const Pane = struct {
     offset: f64 = 0,
     zoom: Zoom = .fit_width,
     pct: f64 = 100,
+    /// Quarter turns clockwise.
+    rot: u2 = 0,
+    spread: L.Spread = .single,
     column: ?Column = null,
     column_w: f64 = 0,
     focus: bool = false,
@@ -62,7 +65,7 @@ test "nested splits survive a round trip" {
     const inner: Split = .{
         .cols = false,
         .ratio = 0.25,
-        .a = .{ .pane = .{ .path = "/b \"x\".pdf", .page = 3, .offset = -12.5, .zoom = .custom, .pct = 140, .focus = true } },
+        .a = .{ .pane = .{ .path = "/b \"x\".pdf", .page = 3, .offset = -12.5, .zoom = .custom, .pct = 140, .rot = 3, .spread = .cover, .focus = true } },
         .b = .{ .pane = .{ .path = "/c.pdf", .zoom = .fit_column, .column = .{ .page = 1, .idx = 2, .rect = .{ .x = 1, .y = 2, .w = 3, .h = 4 } }, .column_w = 200 } },
     };
     const outer: Split = .{ .cols = true, .ratio = 0.5, .a = .{ .pane = .{ .path = "/a.pdf" } }, .b = .{ .split = &inner } };

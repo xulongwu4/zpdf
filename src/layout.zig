@@ -27,6 +27,13 @@ pub const Anchor = struct {
     }
 };
 
+/// Which pages are side by side: none, 1-2 and 3-4, or 2-3 and 4-5 with the
+/// first page alone, like the cover of a book.
+pub const Spread = enum { single, double, cover };
+
+/// Gap between two pages that are side by side, in pixels.
+pub const spine: f64 = 4;
+
 /// Gap between pages and padding around the document, in pixels.
 pub const gap: f64 = 16;
 pub const pad: f64 = 28;
@@ -35,8 +42,13 @@ pub const pad: f64 = 28;
 pub const ppu_100: f64 = 96.0 / 72.0;
 
 pub const Layout = struct {
+    /// Page sizes in points, before turning.
     sizes: []const Size,
+    /// Top of each page. Pages side by side have the same top.
     offsets: []f64,
+    /// Quarter turns clockwise. Points on a page do not depend on it.
+    rot: u2 = 0,
+    spread: Spread = .single,
     ppu: f64 = 1,
     content_w: f64 = 0,
     total_h: f64 = 0,
@@ -54,14 +66,52 @@ pub const Layout = struct {
         self.ppu = ppu;
         self.viewport_w = viewport_w;
         var y: f64 = pad;
-        var max_w: f64 = 0;
-        for (self.sizes, 0..) |s, i| {
-            self.offsets[i] = y;
-            y += s.h * ppu + gap;
-            max_w = @max(max_w, s.w * ppu);
+        var i: usize = 0;
+        while (i < self.sizes.len) {
+            const next = self.rowLast(i) + 1;
+            var h: f64 = 0;
+            for (i..next) |k| {
+                self.offsets[k] = y;
+                h = @max(h, self.viewSize(k).h * ppu);
+            }
+            y += h + gap;
+            i = next;
         }
         self.total_h = if (self.sizes.len > 0) y - gap + pad else 0;
-        self.content_w = max_w + 2 * pad;
+        self.content_w = self.maxSize().w * ppu + self.spineW() + 2 * pad;
+    }
+
+    fn paired(self: Layout) bool {
+        return self.spread != .single and self.sizes.len > 1;
+    }
+
+    pub fn spineW(self: Layout) f64 {
+        return if (self.paired()) spine else 0;
+    }
+
+    /// First and last page of the row with page `i`.
+    pub fn rowFirst(self: Layout, i: usize) usize {
+        return if (self.paired() and i > 0 and self.isRight(i)) i - 1 else i;
+    }
+
+    pub fn rowLast(self: Layout, i: usize) usize {
+        return if (self.paired() and !self.isRight(i)) @min(i + 1, self.sizes.len - 1) else i;
+    }
+
+    /// Whether page `i` is on the right of its row, when rows have two pages.
+    fn isRight(self: Layout, i: usize) bool {
+        return (i % 2 == 1) == (self.spread == .double);
+    }
+
+    /// Whether width and height are swapped.
+    pub fn turned(self: Layout) bool {
+        return self.rot % 2 == 1;
+    }
+
+    /// The size of page `i` as shown, in points.
+    pub fn viewSize(self: Layout, i: usize) Size {
+        const s = self.sizes[i];
+        return if (self.turned()) .{ .w = s.h, .h = s.w } else s;
     }
 
     pub fn docWidth(self: Layout) f64 {
@@ -69,12 +119,52 @@ pub const Layout = struct {
     }
 
     pub fn pageRect(self: Layout, i: usize) Rect {
-        const s = self.sizes[i];
+        const s = self.viewSize(i);
         const w = s.w * self.ppu;
-        return .{ .x = @round((self.docWidth() - w) / 2), .y = self.offsets[i], .w = w, .h = s.h * self.ppu };
+        const mid = self.docWidth() / 2;
+        const x = if (!self.paired()) mid - w / 2 else if (self.isRight(i)) mid + spine / 2 else mid - spine / 2 - w;
+        return .{ .x = @round(x), .y = self.offsets[i], .w = w, .h = s.h * self.ppu };
     }
 
-    /// Index of the last page whose top is at or above `y`.
+    /// The part `r` of page `i`, given in points, in pixels from the top left
+    /// corner of the page as shown.
+    pub fn rectOn(self: Layout, i: usize, r: Rect) Rect {
+        const s = self.sizes[i];
+        const q: Rect = switch (self.rot) {
+            0 => r,
+            1 => .{ .x = s.h - r.y - r.h, .y = r.x, .w = r.h, .h = r.w },
+            2 => .{ .x = s.w - r.x - r.w, .y = s.h - r.y - r.h, .w = r.w, .h = r.h },
+            3 => .{ .x = r.y, .y = s.w - r.x - r.w, .w = r.h, .h = r.w },
+        };
+        const k = self.ppu;
+        return .{ .x = q.x * k, .y = q.y * k, .w = q.w * k, .h = q.h * k };
+    }
+
+    /// Like `rectOn`, but in pixels of the document.
+    pub fn toView(self: Layout, i: usize, r: Rect) Rect {
+        const o = self.pageRect(i);
+        var q = self.rectOn(i, r);
+        q.x += o.x;
+        q.y += o.y;
+        return q;
+    }
+
+    /// The point of page `i`, in points, at (x, y) in the document. It can be
+    /// outside the page.
+    pub fn toPage(self: Layout, i: usize, x: f64, y: f64) [2]f64 {
+        const o = self.pageRect(i);
+        const s = self.sizes[i];
+        const vx = (x - o.x) / self.ppu;
+        const vy = (y - o.y) / self.ppu;
+        return switch (self.rot) {
+            0 => .{ vx, vy },
+            1 => .{ vy, s.h - vx },
+            2 => .{ s.w - vx, s.h - vy },
+            3 => .{ s.w - vy, vx },
+        };
+    }
+
+    /// The first page of the last row whose top is at or above `y`.
     pub fn pageAt(self: Layout, y: f64) usize {
         if (self.offsets.len == 0) return 0;
         var lo: usize = 0;
@@ -83,7 +173,13 @@ pub const Layout = struct {
             const mid = (lo + hi) / 2;
             if (self.offsets[mid] <= y) lo = mid else hi = mid;
         }
-        return lo;
+        return self.rowFirst(lo);
+    }
+
+    /// Like `pageAt`, but the page of the row on whose side `x` is.
+    pub fn pageAtPoint(self: Layout, x: f64, y: f64) usize {
+        const i = self.pageAt(y);
+        return if (x < self.docWidth() / 2) i else self.rowLast(i);
     }
 
     pub fn anchor(self: Layout, y: f64) Anchor {
@@ -91,19 +187,66 @@ pub const Layout = struct {
         return .{ .page = i, .offset_pt = (y - self.offsets[i]) / self.ppu };
     }
 
+    /// Where reading goes on from `y`: like `anchor`, but the gap below a row
+    /// belongs to the next one. On turned pages it is the start of the page.
+    pub fn readingFrom(self: Layout, y: f64) Anchor {
+        const a = self.anchor(y);
+        const last = self.rowLast(a.page);
+        const h = @max(self.viewSize(a.page).h, self.viewSize(last).h);
+        if (a.offset_pt >= h and last + 1 < self.sizes.len) return .{ .page = last + 1, .offset_pt = 0 };
+        return if (self.rot == 0) a else .{ .page = a.page, .offset_pt = 0 };
+    }
+
     pub fn resolve(self: Layout, a: Anchor) f64 {
         return self.offsets[a.page] + a.offset_pt * self.ppu;
     }
 
+    /// `a` for keeping: the position on a turned page becomes the same part of
+    /// the height of the page before turning.
+    pub fn upright(self: Layout, a: Anchor) Anchor {
+        var b = a;
+        if (self.turned()) b.offset_pt *= self.sizes[a.page].h / self.sizes[a.page].w;
+        return b;
+    }
+
+    /// The reverse of `upright`.
+    pub fn fromUpright(self: Layout, a: Anchor) Anchor {
+        var b = a;
+        if (self.turned()) b.offset_pt *= self.sizes[a.page].w / self.sizes[a.page].h;
+        return b;
+    }
+
+    /// Size in points of the largest row, without the gap between its pages.
     pub fn maxSize(self: Layout) Size {
         var m: Size = .{ .w = 1, .h = 1 };
-        for (self.sizes) |s| {
+        for (0..self.sizes.len) |i| {
+            const s = self.viewSize(i);
             m.w = @max(m.w, s.w);
             m.h = @max(m.h, s.h);
         }
+        if (self.paired()) m.w *= 2;
         return m;
     }
 };
+
+/// Where the top left corner of a page goes when the page is shown in `r`
+/// after `rot` quarter turns.
+pub fn turnOrigin(r: Rect, rot: u2) [2]f64 {
+    return .{
+        if (rot == 1 or rot == 2) r.x + r.w else r.x,
+        if (rot == 2 or rot == 3) r.y + r.h else r.y,
+    };
+}
+
+/// A movement on screen as a movement on a page after `rot` quarter turns.
+pub fn turnBack(rot: u2, dx: f64, dy: f64) [2]f64 {
+    return switch (rot) {
+        0 => .{ dx, dy },
+        1 => .{ dy, -dx },
+        2 => .{ -dx, -dy },
+        3 => .{ -dy, dx },
+    };
+}
 
 pub fn fitWidth(max_w_pt: f64, viewport_w: f64) f64 {
     return @max(0.05, (viewport_w - 2 * pad) / max_w_pt);
@@ -299,6 +442,81 @@ test "pageAt and anchor survive zoom" {
     const a = l.anchor(l.offsets[1] + 50);
     l.update(3, 300);
     try t.expectApproxEqAbs(l.offsets[1] + 150, l.resolve(a), 1e-9);
+}
+
+test "turned pages swap their sides, and points go there and back" {
+    const sizes = [_]Size{ .{ .w = 100, .h = 200 }, .{ .w = 60, .h = 80 } };
+    var l = try Layout.init(t.allocator, &sizes);
+    defer l.deinit(t.allocator);
+    const r: Rect = .{ .x = 10, .y = 20, .w = 30, .h = 5 };
+    for ([_]u2{ 0, 1, 2, 3 }) |rot| {
+        l.rot = rot;
+        l.update(2, 1000);
+        const page = l.pageRect(0);
+        try t.expectEqual(@as(f64, if (rot % 2 == 1) 400 else 200), page.w);
+        const v = l.toView(0, r);
+        try t.expectEqual(@as(f64, if (rot % 2 == 1) 10 else 60), v.w);
+        try t.expect(page.contains(v.x, v.y) and page.contains(v.x + v.w, v.y + v.h));
+        // The middle, because the corners change places.
+        const p = l.toPage(0, v.x + v.w / 2, v.y + v.h / 2);
+        try t.expectApproxEqAbs(25, p[0], 1e-9);
+        try t.expectApproxEqAbs(22.5, p[1], 1e-9);
+        // The top left corner of the page, and a step to the right on screen.
+        const o = turnOrigin(page, rot);
+        const c = l.toPage(0, o[0], o[1]);
+        try t.expectApproxEqAbs(0, c[0], 1e-9);
+        try t.expectApproxEqAbs(0, c[1], 1e-9);
+        const q = l.toPage(0, o[0] + 2, o[1]);
+        const d = turnBack(rot, 1, 0);
+        try t.expectApproxEqAbs(d[0], q[0], 1e-9);
+        try t.expectApproxEqAbs(d[1], q[1], 1e-9);
+        const a: Anchor = .{ .page = 0, .offset_pt = 30 };
+        try t.expectApproxEqAbs(30, l.fromUpright(l.upright(a)).offset_pt, 1e-9);
+    }
+    // One quarter turn clockwise: the left side of the page is on top.
+    l.rot = 1;
+    l.update(1, 1000);
+    try t.expectEqual(Rect{ .x = 175, .y = 10, .w = 5, .h = 30 }, l.rectOn(0, r));
+    try t.expectEqual(@as(f64, 60), l.upright(.{ .page = 0, .offset_pt = 30 }).offset_pt);
+}
+
+test "two pages side by side, with and without a cover" {
+    const sizes = [_]Size{ .{ .w = 100, .h = 200 }, .{ .w = 50, .h = 100 }, .{ .w = 100, .h = 200 } };
+    var l = try Layout.init(t.allocator, &sizes);
+    defer l.deinit(t.allocator);
+    l.spread = .double;
+    l.update(1, 1000);
+    try t.expectEqual(@as(f64, 200), l.maxSize().w);
+    try t.expectEqual(l.offsets[0], l.offsets[1]);
+    try t.expectEqual(pad + 200 + gap, l.offsets[2]);
+    try t.expectEqual(pad + 200 + gap + 200 + pad, l.total_h);
+    try t.expectEqual(@as(f64, 398), l.pageRect(0).x);
+    try t.expectEqual(@as(f64, 502), l.pageRect(1).x);
+    try t.expectEqual(@as(f64, 398), l.pageRect(2).x);
+    try t.expectEqual(@as(usize, 0), l.pageAt(pad + 10));
+    try t.expectEqual(@as(usize, 1), l.pageAtPoint(510, pad + 10));
+    try t.expectEqual(@as(usize, 2), l.pageAtPoint(510, l.offsets[2] + 10)); // alone in its row
+    try t.expectEqual(@as(usize, 0), l.rowFirst(1));
+    try t.expectEqual(@as(usize, 1), l.rowLast(0));
+    try t.expectEqual(@as(usize, 2), l.rowLast(2));
+    // The gap above a row belongs to it when reading.
+    try t.expectEqual(Anchor{ .page = 2, .offset_pt = 0 }, l.readingFrom(l.offsets[2] - gap));
+    try t.expectEqual(Anchor{ .page = 0, .offset_pt = 150 }, l.readingFrom(pad + 150));
+
+    l.spread = .cover;
+    l.update(1, 1000);
+    try t.expectEqual(@as(f64, 502), l.pageRect(0).x);
+    try t.expectEqual(@as(f64, 448), l.pageRect(1).x);
+    try t.expectEqual(@as(usize, 0), l.rowLast(0));
+    try t.expectEqual(@as(usize, 1), l.rowFirst(2));
+    try t.expectEqual(l.offsets[1], l.offsets[2]);
+
+    // A document with one page has it in the middle.
+    var one = try Layout.init(t.allocator, sizes[0..1]);
+    defer one.deinit(t.allocator);
+    one.spread = .double;
+    one.update(1, 1000);
+    try t.expectEqual(@as(f64, 450), one.pageRect(0).x);
 }
 
 test "fit scales" {

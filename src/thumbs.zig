@@ -15,10 +15,10 @@ pub const pad: f64 = 28;
 pub const label_h: f64 = 24;
 
 /// Box height for a document: its tallest page shape, clamped so odd pages
-/// do not stretch every cell.
-pub fn boxHeight(sizes: []const L.Size) f64 {
+/// do not stretch every cell. `turned` swaps the sides of the pages.
+pub fn boxHeight(sizes: []const L.Size, turned: bool) f64 {
     var r: f64 = 0;
-    for (sizes) |s| r = @max(r, s.h / @max(1, s.w));
+    for (sizes) |s| r = @max(r, if (turned) s.w / @max(1, s.h) else s.h / @max(1, s.w));
     return @round(box_w * std.math.clamp(r, 0.5, 1.6));
 }
 
@@ -158,8 +158,9 @@ test "grid steps" {
 
 test "box height and page rect" {
     const sizes = [_]L.Size{ .{ .w = 612, .h = 792 }, .{ .w = 792, .h = 612 } };
-    const bh = boxHeight(&sizes);
+    const bh = boxHeight(&sizes, false);
     try t.expectEqual(@round(box_w * 792.0 / 612.0), bh);
+    try t.expectEqual(@round(box_w * 0.5), boxHeight(&.{.{ .w = 100, .h = 300 }}, true));
     const r = pageRect(sizes[1], 10, 20, bh);
     try t.expectEqual(box_w, r.w);
     try t.expectEqual(20 + bh, r.y + r.h);
