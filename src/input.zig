@@ -88,6 +88,7 @@ pub const Action = enum {
     grow_w,
     shrink_w,
     pane_to_tab,
+    print,
 };
 
 pub const Result = struct {
@@ -185,6 +186,7 @@ pub const Parser = struct {
             '+', '=' => .zoom_in,
             '-' => .zoom_out,
             '0' => .zoom_reset,
+            'p' => .print,
             else => .none,
         } };
 
@@ -324,6 +326,7 @@ pub const Command = union(enum) {
     fullscreen,
     reload: bool,
     restore,
+    print,
     annots,
     figures,
     /// The bookmark's name.
@@ -399,6 +402,7 @@ pub fn parseCommand(line: []const u8) Command {
     if (eq(name, &.{ "fs", "fullscreen" })) return .fullscreen;
     if (eq(name, &.{ "reload", "r" })) return .{ .reload = force };
     if (eq(name, &.{"restore"})) return .restore;
+    if (eq(name, &.{ "print", "hardcopy" })) return .print;
     if (eq(name, &.{ "annots", "annotations", "notes" })) return .annots;
     if (eq(name, &.{ "figures", "figs", "lof" })) return .figures;
     if (eq(name, &.{"bmark"})) return .{ .bmark = arg };
@@ -535,6 +539,7 @@ test "tabs and windows" {
     try t.expectEqual(Action.none, p.feed(.ch('z')).action);
     try t.expectEqual(Action.scroll_down, p.feed(.ch('j')).action);
     try t.expectEqual(Action.tab_next, p.feed(.{ .special = .page_down, .ctrl = true }).action);
+    try t.expectEqual(Action.print, p.feed(.{ .char = 'p', .ctrl = true }).action);
 }
 
 test "tab and window commands" {
@@ -564,6 +569,7 @@ test "commands" {
     try t.expectEqual(true, parseCommand("export!").export_notes.force);
     try t.expectEqual(Command{ .reload = true }, parseCommand("e!"));
     try t.expectEqual(true, parseCommand("open! /tmp/a.pdf").open.force);
+    try t.expectEqual(Command.print, parseCommand("print"));
     try t.expectEqual(Command.annots, parseCommand("annots"));
     try t.expectEqual(Command.figures, parseCommand("figures"));
     try t.expectEqual(@as(u32, 12), parseCommand("12").page);

@@ -534,6 +534,50 @@ pub const Document = struct {
         return surf;
     }
 
+    /// Draws page `i` with its annotations onto a printer's `cr` (in points).
+    pub fn print(self: *Document, i: usize, cr: *c.cairo_t) void {
+        if (self.djvu != null) {
+            const scale: f64 = 300.0 / 72.0;
+            const surf = self.render(i, scale, true) orelse return;
+            defer c.cairo_surface_destroy(surf);
+            c.cairo_scale(cr, 1 / scale, 1 / scale);
+            c.cairo_set_source_surface(cr, surf, 0, 0);
+            return c.cairo_paint(cr);
+        }
+        // Poppler prints only annotations that have the print flag, which its
+        // own new ones lack. Set it on all comments and marks for the moment.
+        const mapping = c.poppler_page_get_annot_mapping(self.pages[i]);
+        defer c.poppler_page_free_annot_mapping(mapping);
+        var flagged: std.ArrayList(*c.PopplerAnnot) = .empty;
+        defer flagged.deinit(self.gpa);
+        var marked = false;
+        defer for (flagged.items) |obj| c.poppler_annot_set_flags(obj, c.poppler_annot_get_flags(obj) & ~@as(c.PopplerAnnotFlag, c.POPPLER_ANNOT_FLAG_PRINT));
+        var node = mapping;
+        while (node != null) : (node = node.*.next) {
+            const m: *c.PopplerAnnotMapping = @ptrCast(@alignCast(node.*.data));
+            const obj: *c.PopplerAnnot = m.annot orelse continue;
+            if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(obj)), c.poppler_annot_markup_get_type()) == 0) continue;
+            marked = true;
+            const flags = c.poppler_annot_get_flags(obj);
+            if (flags & c.POPPLER_ANNOT_FLAG_PRINT != 0) continue;
+            flagged.append(self.gpa, obj) catch break;
+            c.poppler_annot_set_flags(obj, flags | c.POPPLER_ANNOT_FLAG_PRINT);
+        }
+        if (marked) {
+            // At some positions on the paper, cairo prints the text under an
+            // underline twice and drops the line. Recorded first, it does not.
+            const size = self.sizes[i];
+            const rec = c.cairo_recording_surface_create(c.CAIRO_CONTENT_COLOR_ALPHA, &.{ .x = 0, .y = 0, .width = size.w, .height = size.h });
+            defer c.cairo_surface_destroy(rec);
+            const rec_cr = c.cairo_create(rec);
+            c.poppler_page_render_full(self.pages[i], rec_cr, 1, render_flags);
+            c.cairo_destroy(rec_cr);
+            c.cairo_set_source_surface(cr, rec, 0, 0);
+            c.cairo_paint(cr);
+        } else c.poppler_page_render_full(self.pages[i], cr, 1, render_flags);
+        self.drawHighlights(i, cr);
+    }
+
     const render_flags: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_ALL & ~@as(c.PopplerRenderAnnotsFlags, c.POPPLER_RENDER_ANNOTS_HIGHLIGHT);
 
     /// Paints page `i`'s highlight annotations onto `cr` (in points): one

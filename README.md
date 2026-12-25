@@ -44,6 +44,7 @@ the application launcher.
 | `^v` | paste into the search, command, comment or password prompt; line breaks become spaces |
 | `F` | fullscreen |
 | `o`, `R` | open a file, reload |
+| `^p` | print, with annotations and without dark mode; pages larger than the paper are shrunk |
 | `O` | recent files, last opened first (j/k to move, Enter to open, Esc to close); also works before any file is open |
 | `v` | visual mode: select text (or drag with the mouse) |
 | `;` | label every word on screen; typing a label starts visual mode there |
@@ -411,7 +412,7 @@ Actions are `scroll-down`, `scroll-up`, `scroll-left`, `scroll-right`, `half-dow
 `command`, `recolor`, `fullscreen`, `outline`, `help`, `hints`, `preview-hints`, `word-hints`, `visual`, `annots`,
 `figures`, `bookmarks`, `set-mark`, `goto-mark`,
 `thumbnails`, `thumb-strip`, `draw`,
-`jump-back`, `jump-forward`, `reload`, `open`, `recent`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
+`jump-back`, `jump-forward`, `reload`, `open`, `recent`, `print`, `quit`, `tab-next`, `tab-prev`, `split-rows`, `split-cols`,
 `focus-left`, `focus-down`, `focus-up`, `focus-right`, `focus-next`, `focus-prev`,
 `close-pane`, `only-pane`, `equalize`, `grow-h`, `shrink-h`, `grow-w`, `shrink-w`,
 `pane-to-tab`, and `nop` (do nothing). `unmap <key>` disables a key, like `map <key> nop`. Counts work
@@ -429,6 +430,7 @@ Press `Tab` on the command line to complete the word before the cursor: command 
 | `:dark`, `:toc`, `:fs`, `:annots`, `:figures`, `:bmarks`, `:help` | toggles and panels |
 | `:bmark <name>`, `:bjump <name>`, `:bdelete <name>` | set, jump to, delete a bookmark |
 | `:reload`, `:reload!` | reload the file |
+| `:print` | open the print dialog |
 | `:restore` | reopen the tabs and panes of the last session (see [Sessions](#sessions)) |
 | `:w [path]`, `:wq`, `:x` | write annotations into the PDF (and close the pane); add `!` to overwrite a file that changed on disk |
 | `:export [path]` | write highlighted text and comments to a Markdown file |

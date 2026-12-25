@@ -373,6 +373,18 @@ const Loaded = struct {
     }
 };
 
+/// A print job, from the dialog until the printer has the pages.
+const Printing = struct {
+    op: *c.GtkPrintOperation,
+    /// Holds a reference, so that a reload or a closed pane does not matter.
+    buf: *Buffer,
+    /// The file when the dialog opened. Poppler reads pages from it as they
+    /// are drawn, so they would be wrong after a change.
+    file: ?renderer.FileId,
+    /// All pages are drawn.
+    drawn: bool = false,
+};
+
 /// One view into a document. Tabs hold trees of panes.
 const Pane = struct {
     loaded: ?Loaded = null,
@@ -486,6 +498,7 @@ pub const Viewer = struct {
     /// Counts the uses of the input line, and the one that a paste is for.
     line_id: u32 = 0,
     paste_id: u32 = 0,
+    printing: ?Printing = null,
     /// Documents waiting for a password; the prompt is for the first one.
     locked: std.ArrayList(Locked) = .empty,
     /// The password just typed, while the document is opened with it.
@@ -806,6 +819,7 @@ pub const Viewer = struct {
         if (v.pos_timer != 0) _ = c.g_source_remove(v.pos_timer);
         if (v.watch_timer != 0) _ = c.g_source_remove(v.watch_timer);
         v.saveSession();
+        v.endPrint();
         v.clearPreview();
         v.clearLinks();
         for (v.tabs.items) |t| {
@@ -1694,7 +1708,7 @@ pub const Viewer = struct {
         const t = v.tab();
         for (v.panes.items) |q| q.closing = q.tab == t;
         if (!v.confirm(v.wouldLose(), force, ":tabclose!")) return;
-        if (v.tabs.items.len == 1) return c.gtk_window_destroy(@ptrCast(v.window));
+        if (v.tabs.items.len == 1) return if (v.mayStopPrint()) c.gtk_window_destroy(@ptrCast(v.window));
         v.freeTree(t.root, null);
         v.gpa.destroy(t);
         _ = v.tabs.orderedRemove(v.tab_idx);
@@ -1703,7 +1717,7 @@ pub const Viewer = struct {
 
     fn quitAll(v: *Viewer, force: bool) void {
         for (v.panes.items) |q| q.closing = true;
-        if (v.confirm(v.wouldLose(), force, ":qa!")) c.gtk_window_destroy(@ptrCast(v.window));
+        if (v.confirm(v.wouldLose(), force, ":qa!") and v.mayStopPrint()) c.gtk_window_destroy(@ptrCast(v.window));
     }
 
     fn onlyPane(v: *Viewer, force: bool) void {
@@ -2046,6 +2060,71 @@ pub const Viewer = struct {
         c.gtk_file_dialog_set_default_filter(dialog, filter);
         c.g_object_unref(filter);
         c.gtk_file_dialog_open(dialog, @ptrCast(v.window), null, &onOpenDone, v);
+    }
+
+    // ── printing ────────────────────────────────────────────────────────
+
+    /// Opens the print dialog for the focused pane's document.
+    fn print(v: *Viewer) void {
+        const l = v.doc() orelse return v.toast("No document", .{});
+        if (v.printing != null) return v.toast("Still printing", .{});
+        if (l.buf.outdated or l.buf.file_touched) return v.toast("The file changed on disk \u{2014} R to reload it before printing", .{});
+        const op = c.gtk_print_operation_new() orelse return;
+        l.buf.refs += 1;
+        v.printing = .{ .op = op, .buf = l.buf, .file = renderer.FileId.of(l.buf.doc.path.ptr) };
+        c.gtk_print_operation_set_job_name(op, l.buf.doc.title.ptr);
+        c.gtk_print_operation_set_n_pages(op, @intCast(l.buf.doc.pages.len));
+        c.gtk_print_operation_set_current_page(op, @intCast(v.currentPage()));
+        c.gtk_print_operation_set_embed_page_setup(op, 1);
+        c.gtk_print_operation_set_unit(op, c.GTK_UNIT_POINTS);
+        c.gtk_print_operation_set_show_progress(op, 1);
+        c.gtk_print_operation_set_allow_async(op, 1);
+        connect(op, "begin-print", &onPrintBegin, v);
+        connect(op, "request-page-setup", &onPrintSetup, v);
+        connect(op, "draw-page", &onPrintPage, v);
+        connect(op, "status-changed", &onPrintStatus, v);
+        connect(op, "done", &onPrintDone, v);
+        // An error is reported by "done" too.
+        _ = c.gtk_print_operation_run(op, c.GTK_PRINT_OPERATION_ACTION_PRINT_DIALOG, @ptrCast(v.window), null);
+    }
+
+    /// Cancels the job when its file changed. A dialog says so, because the
+    /// message of the automatic reload would replace one in the status bar.
+    fn checkPrintFile(v: *Viewer) void {
+        const p = v.printing orelse return;
+        if (std.meta.eql(p.file, renderer.FileId.of(p.buf.doc.path.ptr))) return;
+        c.gtk_print_operation_cancel(p.op);
+        const alert = c.gtk_alert_dialog_new("The file changed on disk, so it was not printed. Print it again.") orelse return;
+        defer c.g_object_unref(alert);
+        c.gtk_alert_dialog_show(alert, @ptrCast(v.window));
+    }
+
+    /// Ends the job once its pages are drawn and sent.
+    fn checkPrint(v: *Viewer) void {
+        const p = v.printing orelse return;
+        const status = c.gtk_print_operation_get_status(p.op);
+        if (!p.drawn or status < c.GTK_PRINT_STATUS_PENDING) return;
+        if (status == c.GTK_PRINT_STATUS_FINISHED_ABORTED) v.toast("Printing failed", .{}) else v.toast("Printed {s}", .{p.buf.doc.title});
+        v.endPrint();
+    }
+
+    fn endPrint(v: *Viewer) void {
+        const p = v.printing orelse return;
+        v.printing = null;
+        _ = c.g_signal_handlers_disconnect_matched(p.op, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, v);
+        c.g_object_unref(p.op);
+        p.buf.refs -= 1;
+        if (p.buf.refs == 0) p.buf.destroy(v.gpa);
+    }
+
+    /// Lets the window close while it prints on the second try within 3 s.
+    fn mayStopPrint(v: *Viewer) bool {
+        if (v.printing == null) return true;
+        const now = c.g_get_monotonic_time();
+        if (now - v.quit_armed <= 3_000_000) return true;
+        v.quit_armed = now;
+        v.toast("Still printing \u{2014} close again to cancel it", .{});
+        return false;
     }
 
     fn doc(v: *Viewer) ?*Loaded {
@@ -2730,6 +2809,7 @@ pub const Viewer = struct {
             .jump_back => v.jumpBack(),
             .jump_forward => v.jumpForward(),
             .reload => if (v.allowDiscard(v.reloadLoses(), false, ":reload!")) if (v.doc()) |l| v.reloadBuffer(l.buf),
+            .print => v.print(),
             .open => if (v.allowDiscard(v.openLoses(), false, ":open! <path>")) v.openDialog(),
             .recent => v.openRecent(),
             .quit => v.closePane(false, "q again"),
@@ -2954,6 +3034,7 @@ pub const Viewer = struct {
             .fullscreen => v.toggleFullscreen(),
             .reload => |force| if (v.allowDiscard(v.reloadLoses(), force, ":reload!")) if (v.doc()) |l| v.reloadBuffer(l.buf),
             .restore => v.restoreSession(),
+            .print => v.print(),
             .config => |line| v.applyConfig(line),
         }
     }
@@ -5912,6 +5993,7 @@ pub const Viewer = struct {
         .{ ":", "command line" },
         .{ "^v", "paste into a prompt" },
         .{ "o  O", "open a file / a recent file" },
+        .{ "^p", "print" },
         .{ "R", "reload" },
         .{ "gt  gT", "next / previous tab" },
         .{ "^w v  ^w s", "split right / below" },
@@ -6954,7 +7036,7 @@ fn onLeave(_: ?*anyopaque, data: c.gpointer) callconv(.c) void {
 fn onCloseRequest(_: ?*anyopaque, data: c.gpointer) callconv(.c) c.gboolean {
     const v = from(data);
     for (v.panes.items) |q| q.closing = true;
-    return @intFromBool(!v.confirm(v.wouldLose(), false, "close again"));
+    return @intFromBool(!(v.confirm(v.wouldLose(), false, "close again") and v.mayStopPrint()));
 }
 
 fn onClick(_: ?*anyopaque, n_press: c_int, x: f64, y: f64, data: c.gpointer) callconv(.c) void {
@@ -7098,6 +7180,50 @@ fn onOpenDone(source: [*c]c.GObject, res: ?*c.GAsyncResult, data: c.gpointer) ca
     const path = c.g_file_get_path(file) orelse return;
     defer c.g_free(path);
     _ = v.openPath(path);
+}
+
+fn onPrintBegin(_: ?*anyopaque, _: ?*c.GtkPrintContext, data: c.gpointer) callconv(.c) void {
+    from(data).checkPrintFile();
+}
+
+/// Turns the paper for wide pages.
+fn onPrintSetup(_: ?*anyopaque, _: ?*c.GtkPrintContext, nr: c_int, setup: ?*c.GtkPageSetup, data: c.gpointer) callconv(.c) void {
+    const p = from(data).printing orelse return;
+    const s = p.buf.doc.sizes[@intCast(nr)];
+    if (s.w > s.h) c.gtk_page_setup_set_orientation(setup, c.GTK_PAGE_ORIENTATION_LANDSCAPE);
+}
+
+/// Centers the page in the printable area and shrinks it when it is larger.
+fn onPrintPage(_: ?*anyopaque, ctx: ?*c.GtkPrintContext, nr: c_int, data: c.gpointer) callconv(.c) void {
+    const v = from(data);
+    const p = v.printing orelse return;
+    const i: usize = @intCast(nr);
+    const cr = c.gtk_print_context_get_cairo_context(ctx) orelse return;
+    const w = c.gtk_print_context_get_width(ctx);
+    const h = c.gtk_print_context_get_height(ctx);
+    const s = p.buf.doc.sizes[i];
+    const scale = @min(1, w / s.w, h / s.h);
+    c.cairo_translate(cr, (w - s.w * scale) / 2, (h - s.h * scale) / 2);
+    c.cairo_scale(cr, scale, scale);
+    p.buf.doc.print(i, cr);
+    v.checkPrintFile();
+}
+
+fn onPrintStatus(_: ?*anyopaque, data: c.gpointer) callconv(.c) void {
+    from(data).checkPrint();
+}
+
+fn onPrintDone(op: ?*c.GtkPrintOperation, result: c.GtkPrintOperationResult, data: c.gpointer) callconv(.c) void {
+    const v = from(data);
+    if (v.printing) |*p| p.drawn = true;
+    if (result == c.GTK_PRINT_OPERATION_RESULT_APPLY) return v.checkPrint();
+    if (result == c.GTK_PRINT_OPERATION_RESULT_ERROR) {
+        var err: [*c]c.GError = null;
+        c.gtk_print_operation_get_error(op, &err);
+        v.toast("Cannot print: {s}", .{if (err != null) std.mem.span(err.*.message) else "unknown error"});
+        c.g_clear_error(&err);
+    }
+    v.endPrint();
 }
 
 fn onDestroy(_: ?*anyopaque, data: c.gpointer) callconv(.c) void {
