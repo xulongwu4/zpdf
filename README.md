@@ -1,3 +1,5 @@
+<img src="data/zpdf.svg" alt="zpdf icon" width="96">
+
 # zpdf
 
 A small, keyboard-driven PDF and DjVu reader written in Zig, using GTK4, poppler-glib and djvulibre.
